@@ -1,0 +1,13 @@
+[package]
+name = "magnepad-model"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "The pointer magnet's motion model, loaded by the patched niri"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+# Panics are caught at the boundary and reported to niri; they must unwind to get there.
+panic = "unwind"

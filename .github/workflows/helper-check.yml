@@ -1,0 +1,55 @@
+name: helper-check
+
+on:
+  push:
+    paths: [helper/**, model/**, "*.py", tools/**, .github/workflows/helper-check.yml]
+  pull_request:
+    paths: [helper/**, model/**, "*.py", tools/**, .github/workflows/helper-check.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        # (bash by name, for pipefail)
+        shell: bash
+        working-directory: helper
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Python syntax
+        run: python3 -m py_compile ../*.py ../tools/*.py
+      - name: Test the motion model
+        run: cargo test --locked --manifest-path ../model/Cargo.toml
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            helper/target
+          key: helper-${{ hashFiles('helper/Cargo.lock') }}
+      - name: cargo test
+        run: cargo test --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: warnings
+        if: always()
+        run: grep -A 8 '^warning' "$RUNNER_TEMP/test.log" || echo "none"
+
+  # Optional static binary for testing AT-SPI discovery with magnepad --scan.
+  binary:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: helper
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magnepad-musl
+          path: helper/target/x86_64-unknown-linux-musl/release/magnepad
+          retention-days: 3

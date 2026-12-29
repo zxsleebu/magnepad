@@ -1,0 +1,58 @@
+name: niri-check
+
+on:
+  push:
+    paths: [niri/magnet.patch, flake.lock, .github/workflows/niri-check.yml]
+  pull_request:
+    paths: [niri/magnet.patch, flake.lock, .github/workflows/niri-check.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - id: niri
+        run: |
+          rev=$(jq -r .nodes.nixpkgs.locked.rev flake.lock)
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "version=$(nix eval --raw "github:NixOS/nixpkgs/$rev#niri.version")" >> "$GITHUB_OUTPUT"
+      # Dependencies checked before; niri's own crates are checked again every run.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/target
+          key: niri-check-${{ steps.niri.outputs.rev }}-${{ hashFiles('niri/magnet.patch') }}
+          restore-keys: niri-check-${{ steps.niri.outputs.rev }}-
+      - name: cargo check
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+          PATCH: ${{ github.workspace }}/niri/magnet.patch
+        run: |
+          mkdir -p "$RUNNER_TEMP/build" && cd "$RUNNER_TEMP/build"
+          nix develop "github:NixOS/nixpkgs/${{ steps.niri.outputs.rev }}#niri" --command bash -eo pipefail <<'BUILD'
+            # The phases, as in the build: a command here gets the variables, not the functions.
+            source "$stdenv/setup"
+            # The cached target directory is outside the build directory the linker allows.
+            export NIX_ENFORCE_PURITY=0
+            # (it leaves us in the source)
+            runPhase unpackPhase
+            runPhase patchPhase
+            patch -p1 --no-backup-if-mismatch < "$PATCH"
+            # The vendored crates are copied with new times, which would rerun every build
+            # script watching its files: back to before any build.
+            # (where cargoSetupPostUnpackHook copies them, next to the source)
+            find "$RUNNER_TEMP/build/$(stripHash "$cargoDeps")" -exec touch -h -d @1 {} +
+            # With --target, as in the build, so that the RUSTFLAGS niri links with (-lEGL and
+            # the like) are left out of build scripts.
+            cargo check --offline --locked -p niri --target x86_64-unknown-linux-gnu 2>&1 \
+              | tee "$RUNNER_TEMP/check.log"
+          BUILD
+      - name: warnings in the patch's files
+        if: always()
+        run: |
+          files=$(grep -E '^\+\+\+ b/' niri/magnet.patch | sed 's|^+++ b/||' | sort -u)
+          grep -F -f <(printf '%s\n' "$files") "$RUNNER_TEMP/check.log" || echo "none"

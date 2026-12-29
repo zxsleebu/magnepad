@@ -1,0 +1,2987 @@
+diff --git a/niri-ipc/src/lib.rs b/niri-ipc/src/lib.rs
+index 0aa3cb4..fd26221 100644
+--- a/niri-ipc/src/lib.rs
++++ b/niri-ipc/src/lib.rs
+@@ -119,6 +119,157 @@ pub enum Request {
+     OverviewState,
+     /// Request information about screencasts.
+     Casts,
++    /// Configure the pointer magnet: the pointer slows down over target rectangles.
++    Magnet(MagnetRequest),
++}
++
++/// Pointer magnet request.
++///
++/// Relative pointer motion over a window with target rectangles is reshaped by a motion model
++/// loaded from a shared library (see [`MagnetRequest::LoadModel`]), so that the pointer is easy
++/// to stop on the targets. Holding the Mod key turns it off. An effect loaded from a shader
++/// (see [`MagnetRequest::LoadEffect`]) can show which target the pointer is on or pulled to.
++#[derive(Serialize, Deserialize, Debug, Clone)]
++#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
++pub enum MagnetRequest {
++    /// Replace the targets of one window. An empty list removes them.
++    SetTargets {
++        /// Id of the window, as in [`Window::id`].
++        window_id: u64,
++        /// What the rectangle coordinates are relative to.
++        space: MagnetSpace,
++        /// Target rectangles in logical pixels.
++        rects: Vec<MagnetRect>,
++    },
++    /// Remove the targets of all windows.
++    ClearTargets,
++    /// Load the motion model from a shared library, replacing the current one if it loads and
++    /// passes its checks. Parameters it shares with the old one keep their values.
++    LoadModel {
++        /// Path to the library.
++        path: String,
++    },
++    /// Load the pointer effect from a GLSL file, replacing the current one if it compiles.
++    /// Parameters it shares with the old one keep their values.
++    LoadEffect {
++        /// Path to the shader; none removes the effect.
++        path: Option<String>,
++    },
++    /// Change some of the magnet parameters.
++    SetParams(MagnetParamsUpdate),
++    /// Get the magnet parameters, replied with [`Response::MagnetParams`].
++    GetParams,
++    /// Get what the magnet is doing right now, replied with [`Response::MagnetState`].
++    GetState,
++}
++
++/// Origin of magnet target coordinates within a window.
++#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
++#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
++pub enum MagnetSpace {
++    /// Relative to the window's main surface (includes client-side shadows).
++    Surface,
++    /// Relative to the window's visual geometry (as in [`WindowLayout::window_size`]).
++    Geometry,
++}
++
++/// Magnet target rectangle.
++#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
++#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
++pub struct MagnetRect {
++    /// X of the top-left corner.
++    pub x: f64,
++    /// Y of the top-left corner.
++    pub y: f64,
++    /// Width.
++    pub w: f64,
++    /// Height.
++    pub h: f64,
++}
++
++/// What the pointer magnet saw on the last relative motion event.
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
++#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
++pub struct MagnetState {
++    /// Smoothed pointer speed, logical pixels per second.
++    pub speed: f64,
++    /// How much the magnet applies at this speed: 1 when aiming, 0 for fast moves.
++    pub slow: f64,
++    /// Id of the window under the pointer, if it has targets.
++    pub window_id: Option<u64>,
++    /// Number of targets of that window.
++    pub targets: usize,
++    /// Whether the pointer is inside a target.
++    pub inside: bool,
++    /// Strength of the pull towards a nearby target, 0 when none, up to 1.
++    pub pull: f64,
++    /// Why the model was unloaded, if it failed.
++    pub error: Option<String>,
++}
++
++/// Magnet parameters.
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
++#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
++pub struct MagnetParams {
++    /// Whether the magnet works at all.
++    pub enabled: bool,
++    /// Apply to touchpads.
++    pub touchpad: bool,
++    /// Apply to other relative pointer devices (mice, trackpoints, virtual pointers).
++    pub mouse: bool,
++    /// Draw the targets of the window under the pointer and where it is being pulled.
++    pub debug: bool,
++    /// Library the model was loaded from; none loaded means the magnet does nothing.
++    pub model_path: Option<String>,
++    /// The model's own parameters.
++    pub model: Vec<MagnetModelParam>,
++    /// Shader the pointer effect was loaded from; none means no effect.
++    pub effect_path: Option<String>,
++    /// The effect's own parameters.
++    pub effect: Vec<MagnetModelParam>,
++}
++
++/// A parameter of the motion model or the pointer effect.
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
++#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
++pub struct MagnetModelParam {
++    /// Name to set it by.
++    pub name: String,
++    /// Short human-readable name.
++    pub label: String,
++    /// What it does.
++    pub help: String,
++    /// Group to show it in.
++    pub group: String,
++    /// Smallest value.
++    pub min: f64,
++    /// Largest value.
++    pub max: f64,
++    /// Suggested step.
++    pub step: f64,
++    /// Default value.
++    pub default: f64,
++    /// Current value.
++    pub value: f64,
++}
++
++/// Change to the magnet parameters; whatever is left out stays as it is.
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
++#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
++#[serde(default)]
++pub struct MagnetParamsUpdate {
++    /// Whether the magnet works at all.
++    pub enabled: Option<bool>,
++    /// Apply to touchpads.
++    pub touchpad: Option<bool>,
++    /// Apply to other relative pointer devices.
++    pub mouse: Option<bool>,
++    /// Draw what the magnet sees.
++    pub debug: Option<bool>,
++    /// Model parameters by name; unknown names are an error.
++    pub model: std::collections::BTreeMap<String, f64>,
++    /// Effect parameters by name; unknown names are an error.
++    pub effect: std::collections::BTreeMap<String, f64>,
+ }
+ 
+ /// Reply from niri to client.
+@@ -165,6 +316,10 @@ pub enum Response {
+     OverviewState(Overview),
+     /// Information about screencasts.
+     Casts(Vec<Cast>),
++    /// Pointer magnet parameters.
++    MagnetParams(MagnetParams),
++    /// What the pointer magnet is doing right now.
++    MagnetState(MagnetState),
+ }
+ 
+ /// Overview information.
+@@ -1679,6 +1834,13 @@ pub enum Event {
+         /// For example, the config file couldn't be parsed.
+         failed: bool,
+     },
++    /// Pointer magnet targets of a window were dropped because it scrolled under the pointer.
++    ///
++    /// Send fresh targets with [`MagnetRequest::SetTargets`].
++    MagnetTargetsStale {
++        /// Id of the window.
++        window_id: u64,
++    },
+     /// A screenshot was captured.
+     ScreenshotCaptured {
+         /// The file path where the screenshot was saved, if it was written to disk.
+diff --git a/src/input/magnet.rs b/src/input/magnet.rs
+new file mode 100644
+index 0000000..773e954
+--- /dev/null
++++ b/src/input/magnet.rs
+@@ -0,0 +1,1328 @@
++//! Pointer magnet: relative pointer motion is reshaped around target rectangles (buttons, links)
++//! that an external helper sends over IPC, so that the pointer is easy to stop on them.
++//!
++//! How the motion is reshaped is up to a motion model loaded from a shared library over IPC, so
++//! that it can change without rebuilding niri. The model runs inside the compositor, so niri
++//! guards against a broken one as far as it can:
++//!
++//! - the library is checked for the expected interface version and sane parameters, and run
++//!   through a self-test before it replaces the current model;
++//! - panics are caught inside the library and reported as an error code;
++//! - every result is checked: finite numbers, no motion without input, no more than
++//!   `MAX_GAIN` times the input, valid indices, and a time limit;
++//! - on any failure the model is dropped (the magnet stops) and the error is kept for
++//!   `GetState`;
++//! - libraries are never unloaded, and are loaded from a private copy, so rebuilding the file
++//!   in place doesn't affect the running one.
++//!
++//! It can't protect against a model that loops forever or corrupts memory; the model has no
++//! unsafe code besides reading its input and must only loop over the rects it's given.
++//!
++//! Only the user's own motion goes through the model, the pointer never moves by itself, except
++//! for the inertia of a flick, when the model glides it on (see the `glide` module). Holding the
++//! Mod key turns it off, as does the overview. Scrolling a window under the pointer drops its
++//! targets until the helper sends new ones, which it's asked for once the scrolling stops.
++//!
++//! With `debug` on, the targets of the window under the pointer are drawn over it, along with
++//! what the model did. A pointer effect, also loaded over IPC, can show the target the pointer is
++//! on or pulled to (see the `effect` module).
++
++use std::any::Any;
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::time::{Duration, Instant};
++
++use calloop::timer::{TimeoutAction, Timer};
++use calloop::RegistrationToken;
++
++use niri_ipc::{
++    MagnetModelParam, MagnetParams, MagnetParamsUpdate, MagnetRect, MagnetRequest, MagnetSpace,
++    MagnetState, Response,
++};
++use smithay::backend::input::Device;
++use smithay::backend::renderer::element::memory::{
++    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
++};
++use smithay::backend::renderer::element::{Id, Kind};
++use smithay::backend::renderer::utils::CommitCounter;
++use smithay::backend::renderer::Color32F;
++use smithay::desktop::Window;
++use smithay::input::pointer::{CursorIcon, CursorImageStatus};
++use smithay::output::Output;
++use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
++use smithay::utils::{Buffer, Logical, Point, Rectangle, Scale, Size};
++use smithay::wayland::compositor::get_parent;
++
++use crate::backend::Backend;
++use crate::layout::HitType;
++use crate::niri::{Niri, State};
++use crate::render_helpers::renderer::NiriRenderer;
++use crate::render_helpers::solid_color::SolidColorRenderElement;
++
++pub mod effect;
++mod glide;
++
++/// Upper bound on targets per window, to keep the per-event work bounded.
++const MAX_RECTS: usize = 4096;
++
++/// Smoothing of the speed estimate: weight of the newest sample.
++const SPEED_SMOOTHING: f64 = 0.4;
++
++/// A model may make a motion at most this many times longer.
++const MAX_GAIN: f64 = 16.;
++
++/// A model call taking longer than this is a broken model.
++const MAX_CALL_TIME: Duration = Duration::from_millis(5);
++
++/// A window's scrolling has stopped when it hasn't scrolled for this long. Targets the helper
++/// sent while it went on would be dropped at its next step anyway.
++const SCROLL_SETTLE: Duration = Duration::from_millis(80);
++
++#[derive(Debug)]
++pub struct Magnet {
++    enabled: bool,
++    touchpad: bool,
++    mouse: bool,
++    debug: bool,
++    model: Option<model::Model>,
++    /// Values of the model parameters, in the model's order.
++    values: Vec<f64>,
++    targets: HashMap<u64, (MagnetSpace, Vec<model::Rect>)>,
++    /// Smoothed pointer speed, logical pixels per second.
++    speed: f64,
++    last_time_usec: Option<u64>,
++    /// What the last motion saw, for drawing with `debug` on and for the effect.
++    view: Option<View>,
++    /// What the last motion saw, for `GetState`.
++    state: MagnetState,
++    effect: Option<effect::Effect>,
++    /// Values of the effect parameters, in the effect's order.
++    effect_values: Vec<f64>,
++    anim: effect::Anim,
++    /// Pointer buttons held, by code.
++    pressed: Vec<u32>,
++    glide: glide::Glide,
++    /// The effect's circle as a cursor image, for the scale it was made at, and its hotspot.
++    circle: RefCell<Option<(effect::Circle, i32, MemoryRenderBuffer, Point<i32, Buffer>)>>,
++    /// The window whose targets scrolling dropped, and when it last scrolled; the helper is told
++    /// once it stops.
++    scrolled: Option<(u64, Instant)>,
++    scroll_timer: Option<RegistrationToken>,
++}
++
++impl Default for Magnet {
++    fn default() -> Self {
++        Self {
++            enabled: true,
++            touchpad: true,
++            mouse: true,
++            debug: false,
++            model: None,
++            values: Vec::new(),
++            targets: HashMap::new(),
++            speed: 0.,
++            last_time_usec: None,
++            view: None,
++            state: MagnetState::default(),
++            effect: None,
++            effect_values: Vec::new(),
++            anim: effect::Anim::default(),
++            pressed: Vec::new(),
++            glide: glide::Glide::default(),
++            circle: RefCell::new(None),
++            scrolled: None,
++            scroll_timer: None,
++        }
++    }
++}
++
++#[derive(Debug)]
++struct View {
++    output: Output,
++    window_id: u64,
++    /// Output-local position of the window's target coordinates origin.
++    origin: Point<f64, Logical>,
++    out: model::Output,
++    /// The target the pointer is pulled to, as the helper sent it.
++    pull: Option<model::Rect>,
++}
++
++/// Checks that don't need the compositor state, done before going to the event loop.
++pub fn validate(req: &MagnetRequest) -> Result<(), String> {
++    if let MagnetRequest::SetTargets { rects, .. } = req {
++        if rects.len() > MAX_RECTS {
++            return Err(format!("at most {MAX_RECTS} rects per window"));
++        }
++        let ok = |r: &MagnetRect| {
++            [r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) && r.w >= 0. && r.h >= 0.
++        };
++        if !rects.iter().all(ok) {
++            return Err(String::from("rects must be finite with non-negative size"));
++        }
++    }
++    Ok(())
++}
++
++impl Magnet {
++    fn params(&self) -> MagnetParams {
++        let model = self.model.as_ref();
++        let effect = self.effect.as_ref();
++        MagnetParams {
++            enabled: self.enabled,
++            touchpad: self.touchpad,
++            mouse: self.mouse,
++            debug: self.debug,
++            model_path: model.map(|m| m.path.clone()),
++            model: model
++                .into_iter()
++                .flat_map(|m| m.specs.iter())
++                .zip(&self.values)
++                .map(|(s, &value)| MagnetModelParam {
++                    name: s.name.clone(),
++                    label: s.label.clone(),
++                    help: s.help.clone(),
++                    group: s.group.clone(),
++                    min: s.min,
++                    max: s.max,
++                    step: s.step,
++                    default: s.default,
++                    value,
++                })
++                .collect(),
++            effect_path: effect.map(|e| e.path.clone()),
++            effect: effect
++                .into_iter()
++                .flat_map(|e| e.specs.iter())
++                .zip(&self.effect_values)
++                .map(|(s, &value)| MagnetModelParam {
++                    name: s.name.clone(),
++                    label: s.label.clone(),
++                    help: s.help.clone(),
++                    group: String::from("effect"),
++                    min: s.min,
++                    max: s.max,
++                    step: s.step,
++                    default: s.default,
++                    value,
++                })
++                .collect(),
++        }
++    }
++
++    /// A model parameter's value by name.
++    fn model_value(&self, name: &str) -> Option<f64> {
++        let model = self.model.as_ref()?;
++        let i = model.specs.iter().position(|s| s.name == name)?;
++        self.values.get(i).copied()
++    }
++
++    /// The model returned something it mustn't: it's dropped, and the magnet stops.
++    fn model_failed(&mut self, err: String) {
++        warn!("magnet: dropping the model: {err}");
++        self.model = None;
++        self.state.error = Some(err);
++    }
++
++    fn load_model(&mut self, path: &str) -> Result<(), String> {
++        let new = model::load(path)?;
++        // Keep the values of parameters the new model shares with the old one.
++        let old: HashMap<&str, f64> = self
++            .model
++            .iter()
++            .flat_map(|m| m.specs.iter().map(|s| s.name.as_str()))
++            .zip(self.values.iter().copied())
++            .collect();
++        self.values = new
++            .specs
++            .iter()
++            .map(|s| old.get(s.name.as_str()).map_or(s.default, |v| v.clamp(s.min, s.max)))
++            .collect();
++        info!("magnet: loaded model from {path}");
++        self.model = Some(new);
++        self.state.error = None;
++        Ok(())
++    }
++
++    fn update(&mut self, update: MagnetParamsUpdate) -> Result<(), String> {
++        // Check everything before changing anything.
++        let specs = self.model.as_ref().map_or(&[][..], |m| &m.specs[..]);
++        let mut values = self.values.clone();
++        for (name, value) in &update.model {
++            let Some(i) = specs.iter().position(|s| s.name == *name) else {
++                return Err(format!("the model has no parameter {name:?}"));
++            };
++            let s = &specs[i];
++            if !(value.is_finite() && s.min <= *value && *value <= s.max) {
++                return Err(format!("{name} must be in [{}, {}]", s.min, s.max));
++            }
++            values[i] = *value;
++        }
++        let specs = self.effect.as_ref().map_or(&[][..], |e| &e.specs[..]);
++        let mut effect_values = self.effect_values.clone();
++        for (name, value) in &update.effect {
++            let Some(i) = specs.iter().position(|s| s.name == *name) else {
++                return Err(format!("the effect has no parameter {name:?}"));
++            };
++            let s = &specs[i];
++            if !(value.is_finite() && s.min <= *value && *value <= s.max) {
++                return Err(format!("{name} must be in [{}, {}]", s.min, s.max));
++            }
++            effect_values[i] = *value;
++        }
++        self.values = values;
++        self.effect_values = effect_values;
++        self.enabled = update.enabled.unwrap_or(self.enabled);
++        self.touchpad = update.touchpad.unwrap_or(self.touchpad);
++        self.mouse = update.mouse.unwrap_or(self.mouse);
++        self.debug = update.debug.unwrap_or(self.debug);
++        Ok(())
++    }
++}
++
++impl State {
++    pub fn handle_magnet_request(&mut self, req: MagnetRequest) -> Result<Response, String> {
++        if let MagnetRequest::LoadEffect { path } = req {
++            self.load_magnet_effect(path)?;
++            self.niri.queue_redraw_all();
++            return Ok(Response::Handled);
++        }
++        let had_effect = self.niri.magnet.effect.is_some();
++        // The effect only shows the targets of the window under the pointer, on its output.
++        let under_pointer = self.niri.pointer_contents.window.as_ref().and_then(|(w, _)| {
++            let (_, mapped) = self.niri.layout.windows().find(|(_, m)| m.window == *w)?;
++            Some(mapped.id().get())
++        });
++        // Which outputs to redraw for the effect: all of them, or just one, or none.
++        let mut effect_redraw: Option<Option<Output>> = None;
++        let magnet = &mut self.niri.magnet;
++        let was_debug = magnet.debug;
++        match req {
++            MagnetRequest::SetTargets {
++                window_id,
++                space,
++                rects,
++            } => {
++                if rects.is_empty() {
++                    magnet.targets.remove(&window_id);
++                } else {
++                    let rects = rects
++                        .iter()
++                        .map(|r| model::Rect { x: r.x, y: r.y, w: r.w, h: r.h })
++                        .collect();
++                    magnet.targets.insert(window_id, (space, rects));
++                }
++                // Forget windows that have closed.
++                let layout = &self.niri.layout;
++                magnet
++                    .targets
++                    .retain(|id, _| layout.windows().any(|(_, m)| m.id().get() == *id));
++                effect_redraw = if under_pointer == Some(window_id) {
++                    magnet.anim.output.clone().map(Some)
++                } else {
++                    Some(None)
++                };
++            }
++            MagnetRequest::ClearTargets => magnet.targets.clear(),
++            MagnetRequest::LoadModel { path } => magnet.load_model(&path)?,
++            MagnetRequest::LoadEffect { .. } => unreachable!(),
++            MagnetRequest::SetParams(update) => magnet.update(update)?,
++            MagnetRequest::GetParams => return Ok(Response::MagnetParams(magnet.params())),
++            MagnetRequest::GetState => return Ok(Response::MagnetState(magnet.state.clone())),
++        }
++        if was_debug || self.niri.magnet.debug {
++            self.niri.queue_redraw_all();
++        } else if had_effect {
++            match effect_redraw {
++                None => self.niri.queue_redraw_all(),
++                Some(Some(output)) => self.niri.queue_redraw(&output),
++                Some(None) => (),
++            }
++        }
++        Ok(Response::Handled)
++    }
++
++    fn load_magnet_effect(&mut self, path: Option<String>) -> Result<(), String> {
++        let new = match &path {
++            None => None,
++            Some(path) => {
++                let src = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
++                let effect = effect::Effect::parse(path, &src)?;
++                let program = self
++                    .backend
++                    .with_primary_renderer(|renderer| effect.compile(renderer, &src))
++                    .ok_or_else(|| String::from("no renderer to compile the effect with"))??;
++                Some((effect, program))
++            }
++        };
++        let (effect, program) = new.unzip();
++        self.backend
++            .with_primary_renderer(|renderer| effect::set_program(renderer, program));
++
++        // Keep the values of parameters the new effect shares with the old one.
++        let magnet = &mut self.niri.magnet;
++        let old: HashMap<&str, f64> = magnet
++            .effect
++            .iter()
++            .flat_map(|e| e.specs.iter().map(|s| s.name.as_str()))
++            .zip(magnet.effect_values.iter().copied())
++            .collect();
++        let values = effect.iter().flat_map(|e| e.specs.iter()).map(|s| {
++            old.get(s.name.as_str())
++                .map_or(s.default, |v| v.clamp(s.min, s.max))
++        });
++        magnet.effect_values = values.collect();
++        match &path {
++            Some(path) => info!("magnet: loaded effect from {path}"),
++            None => info!("magnet: removed the effect"),
++        }
++        magnet.effect = effect;
++        magnet.anim.reset();
++        Ok(())
++    }
++
++    /// A window that scrolls under the pointer moves its contents away from its targets: drop
++    /// them and, once it stops, tell the helper to send fresh ones. Not at every step: the
++    /// helper would scan the window again and again for targets the next step drops.
++    pub fn magnet_on_scroll(&mut self) {
++        self.magnet_glide_stop();
++        let magnet = &self.niri.magnet;
++        if magnet.targets.is_empty() && magnet.scrolled.is_none() {
++            return;
++        }
++        let Some((window, _)) = &self.niri.pointer_contents.window else {
++            return;
++        };
++        let Some((_, mapped)) = self.niri.layout.windows().find(|(_, m)| m.window == *window)
++        else {
++            return;
++        };
++        let id = mapped.id().get();
++        let magnet = &mut self.niri.magnet;
++        let dropped = magnet.targets.remove(&id).is_some();
++        let scrolling = magnet.scrolled.is_some_and(|(w, _)| w == id);
++        if !dropped && !scrolling {
++            return;
++        }
++        // Another window that was scrolling has stopped.
++        if let Some((other, _)) = magnet.scrolled.filter(|(w, _)| *w != id) {
++            self.ipc_magnet_targets_stale(other);
++        }
++        let magnet = &mut self.niri.magnet;
++        magnet.scrolled = Some((id, Instant::now()));
++        if magnet.scroll_timer.is_none() {
++            let token = self
++                .niri
++                .event_loop
++                .insert_source(Timer::from_duration(SCROLL_SETTLE), |_, _, state| {
++                    state.magnet_scroll_tick()
++                })
++                .unwrap();
++            self.niri.magnet.scroll_timer = Some(token);
++        }
++    }
++
++    fn magnet_scroll_tick(&mut self) -> TimeoutAction {
++        let magnet = &mut self.niri.magnet;
++        let Some((id, at)) = magnet.scrolled else {
++            magnet.scroll_timer = None;
++            return TimeoutAction::Drop;
++        };
++        let since = at.elapsed();
++        if since < SCROLL_SETTLE {
++            return TimeoutAction::ToDuration(SCROLL_SETTLE - since);
++        }
++        magnet.scrolled = None;
++        magnet.scroll_timer = None;
++        self.ipc_magnet_targets_stale(id);
++        TimeoutAction::Drop
++    }
++
++    /// A pointer button was pressed or released: the effect shows it.
++    pub fn magnet_on_button(&mut self, code: u32, pressed: bool) {
++        self.magnet_glide_stop();
++        let magnet = &mut self.niri.magnet;
++        magnet.pressed.retain(|c| *c != code);
++        if pressed {
++            magnet.pressed.push(code);
++        }
++        if !magnet.effect.as_ref().is_some_and(|e| e.uses_press()) {
++            return;
++        }
++        if let Some(output) = magnet.anim.output.clone() {
++            self.niri.queue_redraw(&output);
++        }
++    }
++
++    /// Reshapes the relative motion `delta` from `device` with the pointer at `pos`.
++    pub fn magnet_delta<D: Device + 'static>(
++        &mut self,
++        device: &D,
++        pos: Point<f64, Logical>,
++        delta: Point<f64, Logical>,
++        time_usec: u64,
++    ) -> Point<f64, Logical> {
++        let (delta, view) = self.magnet_delta_inner(device, pos, delta, time_usec);
++        let old = std::mem::replace(&mut self.niri.magnet.view, view);
++        if self.niri.magnet.debug {
++            for output in old.into_iter().map(|v| v.output) {
++                self.niri.queue_redraw(&output);
++            }
++            if let Some(output) = self.niri.magnet.view.as_ref().map(|v| v.output.clone()) {
++                self.niri.queue_redraw(&output);
++            }
++        }
++        delta
++    }
++
++    fn magnet_delta_inner<D: Device + 'static>(
++        &mut self,
++        device: &D,
++        pos: Point<f64, Logical>,
++        delta: Point<f64, Logical>,
++        time_usec: u64,
++    ) -> (Point<f64, Logical>, Option<View>) {
++        let magnet = &self.niri.magnet;
++        if !magnet.enabled || magnet.model.is_none() || magnet.targets.is_empty() {
++            return (delta, None);
++        }
++
++        // Same test as the touchpad settings use.
++        let is_touchpad = (device as &dyn Any)
++            .downcast_ref::<input::Device>()
++            .is_some_and(|d| d.config_tap_finger_count() > 0);
++        if !(if is_touchpad { magnet.touchpad } else { magnet.mouse }) {
++            return (delta, None);
++        }
++
++        // Speed from the user's own motion, before any reshaping. A pause restarts it.
++        let magnet = &mut self.niri.magnet;
++        let dt = magnet
++            .last_time_usec
++            .map(|t| time_usec.saturating_sub(t) as f64 / 1e6)
++            .filter(|dt| *dt > 0. && *dt < 0.1);
++        magnet.last_time_usec = Some(time_usec);
++        magnet.speed = match dt {
++            Some(dt) => {
++                let sample = delta.x.hypot(delta.y) / dt.max(0.002);
++                magnet.speed + (sample - magnet.speed) * SPEED_SMOOTHING
++            }
++            None => 0.,
++        };
++        let error = magnet.state.error.take();
++        magnet.state = MagnetState {
++            speed: magnet.speed,
++            error,
++            ..MagnetState::default()
++        };
++
++        if mod_held(&self.niri, &self.backend) {
++            return (delta, None);
++        }
++
++        // Window contents are zoomed out in the overview.
++        if self.niri.layout.is_overview_open() {
++            return (delta, None);
++        }
++
++        let under = self.niri.contents_under(pos);
++        let (Some(output), Some((window, HitType::Input { win_pos }))) =
++            (under.output.as_ref(), under.window.as_ref())
++        else {
++            return (delta, None);
++        };
++        if under.surface.as_ref().is_some_and(|(s, _)| in_popup(window, s)) {
++            return (delta, None);
++        }
++        let Some((_, mapped)) = self.niri.layout.windows().find(|(_, m)| m.window == *window)
++        else {
++            return (delta, None);
++        };
++        let window_id = mapped.id().get();
++        let magnet = &mut self.niri.magnet;
++        let Some((space, rects)) = magnet.targets.get(&window_id) else {
++            return (delta, None);
++        };
++        let Some(model) = magnet.model.as_ref() else {
++            return (delta, None);
++        };
++
++        // win_pos is the window's surface position within the output.
++        let Some(output_geo) = self.niri.global_space.output_geometry(output) else {
++            return (delta, None);
++        };
++        let mut origin = *win_pos;
++        if *space == MagnetSpace::Geometry {
++            origin += window.geometry().loc.to_f64();
++        }
++        let local = pos - output_geo.loc.to_f64() - origin;
++
++        let input = model::Input {
++            local: model::Vec2 { x: local.x, y: local.y },
++            delta: model::Vec2 { x: delta.x, y: delta.y },
++            speed: magnet.speed,
++            rects: rects.as_ptr(),
++            n_rects: rects.len(),
++            params: magnet.values.as_ptr(),
++            n_params: magnet.values.len(),
++        };
++        let n_rects = rects.len();
++        let out = match model.call(&input, n_rects) {
++            Ok(out) => out,
++            Err(err) => {
++                magnet.model_failed(err);
++                return (delta, None);
++            }
++        };
++
++        let state = &mut magnet.state;
++        state.slow = out.strength;
++        state.window_id = Some(window_id);
++        state.targets = n_rects;
++        state.inside = out.inside >= 0;
++        state.pull = if out.pull >= 0 { out.pull_strength } else { 0. };
++        let target = |i: i64| usize::try_from(i).ok().and_then(|i| rects.get(i)).copied();
++        let view = View {
++            output: output.clone(),
++            window_id,
++            origin,
++            out,
++            pull: target(out.pull),
++        };
++        (Point::from((out.delta.x, out.delta.y)), Some(view))
++    }
++}
++
++/// The target a point is in, as the model sees it: within `margin` of one, or in the gap between
++/// two neighbours at most `bridge` apart (beyond their margins), in the nearer one, so that moving
++/// along a row of buttons never drops out of them in between.
++fn owner(rects: &[model::Rect], [x, y]: [f64; 2], margin: f64, bridge: f64) -> Option<&model::Rect> {
++    let mut nearest: Option<(f64, &model::Rect)> = None;
++    let mut second = f64::INFINITY;
++    for r in rects {
++        let dx = (r.x - margin - x).max(x - (r.x + r.w + margin)).max(0.);
++        let dy = (r.y - margin - y).max(y - (r.y + r.h + margin)).max(0.);
++        let inside = x >= r.x - margin
++            && x < r.x + r.w + margin
++            && y >= r.y - margin
++            && y < r.y + r.h + margin;
++        if inside {
++            return Some(r);
++        }
++        let d = dx.hypot(dy);
++        match nearest {
++            Some((n, _)) if d >= n => second = second.min(d),
++            _ => {
++                second = second.min(nearest.map_or(f64::INFINITY, |(n, _)| n));
++                nearest = Some((d, r));
++            }
++        }
++    }
++    let (d, r) = nearest?;
++    (d + second <= bridge).then_some(r)
++}
++
++/// Whether the Mod key, which turns the magnet off, is held.
++pub fn mod_held(niri: &Niri, backend: &Backend) -> bool {
++    let keyboard = niri.seat.get_keyboard().unwrap();
++    let mod_key = backend.mod_key(&niri.config.borrow());
++    let mods = super::modifiers_from_state(keyboard.modifier_state());
++    mods.contains(mod_key.to_modifiers())
++}
++
++impl Niri {
++    /// Draws the magnet's view of the window under the pointer, with `debug` on.
++    pub fn render_magnet_debug(
++        &self,
++        output: &Output,
++        push: &mut dyn FnMut(SolidColorRenderElement),
++    ) {
++        let magnet = &self.magnet;
++        if !magnet.debug {
++            return;
++        }
++        let Some(view) = magnet.view.as_ref().filter(|v| v.output == *output) else {
++            return;
++        };
++        let Some((_, rects)) = magnet.targets.get(&view.window_id) else {
++            return;
++        };
++        let o = view.origin;
++        let out = &view.out;
++
++        // Colors are premultiplied. Pushed first is drawn on top.
++        let fill = |r: &model::Rect, color: [f32; 4], push: &mut dyn FnMut(SolidColorRenderElement)| {
++            let rect = Rectangle::new(
++                Point::from((o.x + r.x, o.y + r.y)),
++                Size::from((r.w.max(1.), r.h.max(1.))),
++            );
++            push(SolidColorRenderElement::new(
++                Id::new(),
++                rect,
++                CommitCounter::default(),
++                Color32F::from(color),
++                Kind::Unspecified,
++            ));
++        };
++        let outline = |r: &model::Rect, color: [f32; 4], push: &mut dyn FnMut(SolidColorRenderElement)| {
++            for side in [
++                model::Rect { h: 1., ..*r },
++                model::Rect { y: r.y + r.h - 1., h: 1., ..*r },
++                model::Rect { w: 1., ..*r },
++                model::Rect { x: r.x + r.w - 1., w: 1., ..*r },
++            ] {
++                fill(&side, color, push);
++            }
++        };
++        let premul = |[r, g, b]: [f32; 3], a: f32| [r * a, g * a, b * a, a];
++
++        if out.pull >= 0 {
++            let p = out.pull_point;
++            let dot = model::Rect { x: p.x - 3., y: p.y - 3., w: 6., h: 6. };
++            fill(&dot, premul([1., 0.2, 0.1], 0.95), push);
++            let strength = out.pull_strength as f32;
++            fill(&out.pull_rect, premul([1., 0.6, 0.], 0.15 + 0.5 * strength), push);
++            outline(&out.pull_area, premul([1., 0.8, 0.], 0.35), push);
++        }
++        if out.inside >= 0 {
++            fill(&out.inside_rect, premul([0.2, 1., 0.3], 0.3), push);
++        }
++        for r in rects {
++            outline(r, premul([0., 0.8, 1.], 0.7), push);
++        }
++    }
++}
++
++impl Niri {
++    /// Moves the effect's animation on `output` to this frame.
++    pub fn update_magnet_effect(&mut self, backend: &Backend, output: &Output) {
++        if self.magnet.effect.is_none() {
++            return;
++        }
++        let pointer = self.seat.get_pointer().unwrap().current_location();
++        let pos = match self.output_under(pointer) {
++            Some((o, pos)) if o == output => pos,
++            // The pointer isn't here (anymore).
++            _ => {
++                if self.magnet.anim.output.as_ref() == Some(output) {
++                    self.magnet.anim.reset();
++                }
++                return;
++            }
++        };
++        if self.magnet.anim.output.as_ref() != Some(output) {
++            self.magnet.anim.reset();
++            self.magnet.anim.output = Some(output.clone());
++        }
++        let goal = self.magnet_effect_goal(mod_held(self, backend), pos);
++        let now = self.clock.now();
++        let instantly =
++            self.config.borrow().animations.off || self.clock.should_complete_instantly();
++        let magnet = &mut self.magnet;
++        let Some(effect) = magnet.effect.as_ref() else {
++            return;
++        };
++        magnet
++            .anim
++            .update(effect, &magnet.effect_values, goal, now, instantly);
++    }
++
++    /// What the effect should show with the pointer at output-local `pointer`.
++    fn magnet_effect_goal(&self, mod_held: bool, pointer: Point<f64, Logical>) -> effect::Goal {
++        let magnet = &self.magnet;
++        let mut goal = effect::Goal {
++            pointer,
++            pressed: !magnet.pressed.is_empty(),
++            ..Default::default()
++        };
++        if !magnet.enabled || mod_held || self.layout.is_overview_open() {
++            return goal;
++        }
++        let Some((window, HitType::Input { win_pos })) = &self.pointer_contents.window else {
++            return goal;
++        };
++        let Some((_, mapped)) = self.layout.windows().find(|(_, m)| m.window == *window) else {
++            return goal;
++        };
++        let window_id = mapped.id().get();
++        let Some((space, rects)) = magnet.targets.get(&window_id) else {
++            return goal;
++        };
++
++        // Only the arrow and the hand turn into the effect's pointer; the text cursor and the
++        // resize ones stay as they are.
++        let plain_cursor = matches!(
++            self.cursor_manager.cursor_image(),
++            CursorImageStatus::Named(CursorIcon::Default | CursorIcon::Pointer)
++        );
++        goal.draws_pointer = magnet.effect.as_ref().is_some_and(|e| e.draws_pointer)
++            && plain_cursor
++            && self.tablet_cursor_location.is_none()
++            && self.pointer_visibility.is_visible();
++        if let Some((surface, _)) = &self.pointer_contents.surface {
++            if in_popup(window, surface) {
++                return goal;
++            }
++        }
++
++        let mut origin = *win_pos;
++        if *space == MagnetSpace::Geometry {
++            origin += window.geometry().loc.to_f64();
++        }
++        let at = |r: &model::Rect| [origin.x + r.x, origin.y + r.y, r.w, r.h];
++
++        // Inside: against the targets as they are now, every frame, rather than what the model
++        // saw on the last motion. So the effect follows content that changes under a still
++        // pointer (a new message moving a list) as soon as the helper sends the new targets, and
++        // doesn't lag a motion behind. As the model sees it: grown by its margin, with the gaps
++        // between close neighbours going to the nearer one.
++        let margin = magnet.model_value("margin").unwrap_or(0.).max(0.);
++        let bridge = magnet.model_value("bridge").unwrap_or(0.).max(0.);
++        let local = pointer - origin;
++        if let Some(r) = owner(rects, [local.x, local.y], margin, bridge) {
++            goal.target = Some(at(r));
++            goal.inside = true;
++            return goal;
++        }
++
++        // The pull only comes with motion: what the model saw on the last one, while it's about
++        // this window and its target is still there.
++        let Some(view) = magnet.view.as_ref().filter(|v| v.window_id == window_id) else {
++            return goal;
++        };
++        if let Some(r) = view.pull.filter(|r| rects.contains(r)) {
++            goal.target = Some(at(&r));
++            goal.pull = view.out.pull_strength.clamp(0., 1.);
++            let p = view.out.pull_point;
++            goal.pull_point = [origin.x + p.x, origin.y + p.y];
++        }
++        goal
++    }
++
++    /// Whether the effect needs more frames on `output` to finish animating.
++    pub fn magnet_effect_animating(&self, output: &Output) -> bool {
++        let anim = &self.magnet.anim;
++        self.magnet.effect.is_some() && anim.output.as_ref() == Some(output) && anim.animating
++    }
++
++    /// Whether the effect draws the pointer on `output` in place of the arrow or hand cursor.
++    pub fn magnet_hides_cursor(&self, output: &Output) -> bool {
++        self.magnet.effect.is_some() && self.magnet.anim.hides_cursor(output)
++    }
++
++    /// The effect's pointer as a cursor while it's only its circle at rest (see the `effect`
++    /// module), with `pointer` output-local. On the cursor plane, moving it costs no redraw.
++    pub fn magnet_pointer_circle<R: NiriRenderer>(
++        &self,
++        renderer: &mut R,
++        output: &Output,
++        pointer: Point<f64, Logical>,
++        output_scale: Scale<f64>,
++    ) -> Option<MemoryRenderBufferRenderElement<R>> {
++        let magnet = &self.magnet;
++        let effect = magnet.effect.as_ref()?;
++        let anim = &magnet.anim;
++        if anim.output.as_ref() != Some(output) || !anim.static_pointer() {
++            return None;
++        }
++        let circle = effect.circle(&magnet.effect_values)?;
++        // At the integer scale and scaled down from it, as cursors are.
++        let scale = output.current_scale().integer_scale();
++        let mut cached = magnet.circle.borrow_mut();
++        if !cached.as_ref().is_some_and(|(c, s, ..)| *c == circle && *s == scale) {
++            let (buffer, hotspot) = circle.image(scale);
++            *cached = Some((circle, scale, buffer, hotspot));
++        }
++        let (_, _, buffer, hotspot) = cached.as_ref()?;
++        let s = f64::from(scale.max(1));
++        let hotspot =
++            Point::<f64, Logical>::from((f64::from(hotspot.x) / s, f64::from(hotspot.y) / s));
++        let location = (pointer - hotspot).to_physical_precise_round(output_scale);
++        match MemoryRenderBufferRenderElement::from_buffer(
++            renderer,
++            location,
++            buffer,
++            None,
++            None,
++            None,
++            Kind::Cursor,
++        ) {
++            Ok(element) => Some(element),
++            Err(err) => {
++                warn!("error importing the magnet's pointer circle: {err:?}");
++                None
++            }
++        }
++    }
++
++    pub fn render_magnet_effect(
++        &self,
++        output: &Output,
++        push: &mut dyn FnMut(effect::MagnetEffectRenderElement),
++    ) {
++        let magnet = &self.magnet;
++        let Some(effect) = magnet.effect.as_ref() else {
++            return;
++        };
++        if magnet.anim.output.as_ref() != Some(output) {
++            return;
++        }
++        let Some(geo) = self.global_space.output_geometry(output) else {
++            return;
++        };
++        let scale = output.current_scale().fractional_scale();
++        let size = geo.size.to_f64();
++        let time = self.clock.now();
++        if let Some(elem) = magnet.anim.render(effect, &magnet.effect_values, size, scale, time) {
++            push(elem);
++        }
++    }
++}
++
++/// Whether `surface` is in one of the window's popups (a menu) rather than in the window itself:
++/// the window's targets are then under the popup, out of reach.
++fn in_popup(window: &Window, surface: &WlSurface) -> bool {
++    let mut root = surface.clone();
++    while let Some(parent) = get_parent(&root) {
++        root = parent;
++    }
++    window.toplevel().is_some_and(|t| *t.wl_surface() != root)
++}
++
++/// The interface of the model library, as in magnepad's model/src/lib.rs, and loading it.
++mod model {
++    use std::ffi::{c_char, c_void, CStr, CString};
++    use std::os::unix::ffi::OsStrExt as _;
++    use std::path::PathBuf;
++    use std::sync::atomic::{AtomicU32, Ordering};
++    use std::time::Instant;
++
++    use super::{MAX_CALL_TIME, MAX_GAIN, MAX_RECTS};
++
++    const ABI: u32 = 1;
++    const MAX_PARAMS: usize = 64;
++
++    #[repr(C)]
++    #[derive(Debug, Clone, Copy, Default, PartialEq)]
++    pub struct Vec2 {
++        pub x: f64,
++        pub y: f64,
++    }
++
++    #[repr(C)]
++    #[derive(Debug, Clone, Copy, Default, PartialEq)]
++    pub struct Rect {
++        pub x: f64,
++        pub y: f64,
++        pub w: f64,
++        pub h: f64,
++    }
++
++    #[repr(C)]
++    pub struct Input {
++        pub local: Vec2,
++        pub delta: Vec2,
++        pub speed: f64,
++        pub rects: *const Rect,
++        pub n_rects: usize,
++        pub params: *const f64,
++        pub n_params: usize,
++    }
++
++    #[repr(C)]
++    #[derive(Debug, Clone, Copy, Default, PartialEq)]
++    pub struct Output {
++        pub delta: Vec2,
++        pub strength: f64,
++        pub inside: i64,
++        pub inside_rect: Rect,
++        pub pull: i64,
++        pub pull_rect: Rect,
++        pub pull_area: Rect,
++        pub pull_point: Vec2,
++        pub pull_strength: f64,
++    }
++
++    /// Inertia, an interface of its own: a model may have it or not.
++    #[repr(C)]
++    pub struct GlideInput {
++        pub local: Vec2,
++        pub velocity: Vec2,
++        pub rects: *const Rect,
++        pub n_rects: usize,
++        pub params: *const f64,
++        pub n_params: usize,
++    }
++
++    #[repr(C)]
++    #[derive(Debug, Clone, Copy, Default, PartialEq)]
++    pub struct GlidePlan {
++        pub on: u32,
++        pub data: [f64; 8],
++    }
++
++    #[repr(C)]
++    #[derive(Debug, Clone, Copy, Default, PartialEq)]
++    pub struct GlideAt {
++        pub offset: Vec2,
++        pub done: u32,
++    }
++
++    #[repr(C)]
++    struct ParamSpec {
++        name: *const c_char,
++        label: *const c_char,
++        help: *const c_char,
++        group: *const c_char,
++        min: f64,
++        max: f64,
++        step: f64,
++        default: f64,
++    }
++
++    type AbiFn = unsafe extern "C" fn() -> u32;
++    type ParamsFn = unsafe extern "C" fn(*mut usize) -> *const ParamSpec;
++    type ReshapeFn = unsafe extern "C" fn(*const Input, *mut Output) -> i32;
++    type GlideFn = unsafe extern "C" fn(*const GlideInput, *mut GlidePlan) -> i32;
++    type GlideAtFn = unsafe extern "C" fn(*const GlidePlan, f64, *mut GlideAt) -> i32;
++
++    const GLIDE_ABI: u32 = 1;
++    /// A glide must be over this many seconds after the lift.
++    pub const MAX_GLIDE_TIME: f64 = 2.;
++    /// and go at most this far, logical pixels.
++    const MAX_GLIDE_DISTANCE: f64 = 8000.;
++
++    #[derive(Debug, Clone)]
++    pub struct Spec {
++        pub name: String,
++        pub label: String,
++        pub help: String,
++        pub group: String,
++        pub min: f64,
++        pub max: f64,
++        pub step: f64,
++        pub default: f64,
++    }
++
++    #[derive(Debug)]
++    pub struct Model {
++        pub path: String,
++        pub specs: Vec<Spec>,
++        reshape: ReshapeFn,
++        glide: Option<(GlideFn, GlideAtFn)>,
++    }
++
++    impl Model {
++        /// Runs the model and checks what it returns.
++        pub fn call(&self, input: &Input, n_rects: usize) -> Result<Output, String> {
++            let mut out = Output::default();
++            let start = Instant::now();
++            // SAFETY: input points at live arrays of the given lengths, out is writable; the
++            // library passed its checks on load.
++            let rc = unsafe { (self.reshape)(input, &mut out) };
++            let took = start.elapsed();
++            if rc != 0 {
++                return Err(format!("the model failed (code {rc})"));
++            }
++            if took > MAX_CALL_TIME {
++                return Err(format!("the model took {took:?} for one event"));
++            }
++            check(input, &out, n_rects)?;
++            Ok(out)
++        }
++
++        pub fn has_glide(&self) -> bool {
++            self.glide.is_some()
++        }
++
++        /// The glide after a lift, if the model glides at all and does this time.
++        pub fn glide(&self, input: &GlideInput) -> Result<Option<GlidePlan>, String> {
++            let Some((glide, _)) = self.glide else {
++                return Ok(None);
++            };
++            let mut plan = GlidePlan::default();
++            let start = Instant::now();
++            // SAFETY: as for reshape.
++            let rc = unsafe { glide(input, &mut plan) };
++            let took = start.elapsed();
++            if rc != 0 {
++                return Err(format!("the model's glide failed (code {rc})"));
++            }
++            if took > MAX_CALL_TIME {
++                return Err(format!("the model took {took:?} to plan a glide"));
++            }
++            if plan.on == 0 {
++                return Ok(None);
++            }
++            if !plan.data.iter().all(|v| v.is_finite()) {
++                return Err(String::from("the model planned a glide with a non-finite number"));
++            }
++            Ok(Some(plan))
++        }
++
++        /// Where the glide `plan` is `t` seconds after the lift.
++        pub fn glide_at(&self, plan: &GlidePlan, t: f64) -> Result<GlideAt, String> {
++            let Some((_, glide_at)) = self.glide else {
++                return Ok(GlideAt { done: 1, ..GlideAt::default() });
++            };
++            let mut at = GlideAt::default();
++            let start = Instant::now();
++            // SAFETY: plan is readable, at is writable; the library passed its checks on load.
++            let rc = unsafe { glide_at(plan, t, &mut at) };
++            let took = start.elapsed();
++            if rc != 0 {
++                return Err(format!("the model's glide failed (code {rc})"));
++            }
++            if took > MAX_CALL_TIME {
++                return Err(format!("the model took {took:?} for a glide step"));
++            }
++            let (x, y) = (at.offset.x, at.offset.y);
++            if !(x.is_finite() && y.is_finite()) {
++                return Err(String::from("the model's glide went to a non-finite point"));
++            }
++            if x.hypot(y) > MAX_GLIDE_DISTANCE {
++                return Err(format!("the model glided over {MAX_GLIDE_DISTANCE} px"));
++            }
++            if at.done == 0 && t > MAX_GLIDE_TIME {
++                return Err(format!("the model's glide went on over {MAX_GLIDE_TIME} s"));
++            }
++            Ok(at)
++        }
++    }
++
++    fn check(input: &Input, out: &Output, n_rects: usize) -> Result<(), String> {
++        let rect_ok = |r: &Rect| [r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite());
++        let finite = [out.delta.x, out.delta.y, out.strength, out.pull_point.x]
++            .iter()
++            .chain(&[out.pull_point.y, out.pull_strength])
++            .all(|v| v.is_finite())
++            && [out.inside_rect, out.pull_rect, out.pull_area].iter().all(rect_ok);
++        if !finite {
++            return Err(String::from("the model returned a non-finite number"));
++        }
++        let len_in = input.delta.x.hypot(input.delta.y);
++        let len_out = out.delta.x.hypot(out.delta.y);
++        if len_in == 0. && len_out != 0. {
++            return Err(String::from("the model moved the pointer without input"));
++        }
++        if len_out > len_in * MAX_GAIN {
++            return Err(format!("the model sped up motion over {MAX_GAIN} times"));
++        }
++        let index_ok = |i: i64| i == -1 || (0..n_rects as i64).contains(&i);
++        if !index_ok(out.inside) || !index_ok(out.pull) {
++            return Err(String::from("the model returned a target that doesn't exist"));
++        }
++        Ok(())
++    }
++
++    fn dlerror() -> String {
++        // SAFETY: dlerror returns null or a valid C string.
++        let err = unsafe { libc::dlerror() };
++        if err.is_null() {
++            String::from("unknown error")
++        } else {
++            unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
++        }
++    }
++
++    unsafe fn string(ptr: *const c_char, what: &str) -> Result<String, String> {
++        if ptr.is_null() {
++            return Err(format!("parameter {what} is null"));
++        }
++        CStr::from_ptr(ptr)
++            .to_str()
++            .map(String::from)
++            .map_err(|_| format!("parameter {what} is not UTF-8"))
++    }
++
++    pub fn load(path: &str) -> Result<Model, String> {
++        // A private copy: dlopen of a path it has loaded before returns the old library, and a
++        // file rebuilt in place under a loaded library would break it.
++        static COUNTER: AtomicU32 = AtomicU32::new(0);
++        let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
++        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
++        let copy = dir.join(format!("niri-magnet-model-{}-{n}.so", std::process::id()));
++        std::fs::copy(path, &copy).map_err(|e| format!("can't read {path}: {e}"))?;
++        let cpath = CString::new(copy.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
++        // SAFETY: loading a library runs its initializers; the user asked for this one. It is
++        // never unloaded, so pointers into it stay valid.
++        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
++        let _ = std::fs::remove_file(&copy);
++        if handle.is_null() {
++            return Err(format!("can't load {path}: {}", dlerror()));
++        }
++
++        let sym = |name: &CStr| -> Result<*mut c_void, String> {
++            // SAFETY: handle is a loaded library.
++            let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
++            if p.is_null() {
++                Err(format!("{path} has no {}", name.to_string_lossy()))
++            } else {
++                Ok(p)
++            }
++        };
++        // SAFETY: the symbols are functions with these signatures by the model interface,
++        // whose version is checked first.
++        let abi: AbiFn = unsafe { std::mem::transmute(sym(c"magnepad_model_abi")?) };
++        let abi = unsafe { abi() };
++        if abi != ABI {
++            return Err(format!("{path} has model interface {abi}, niri needs {ABI}"));
++        }
++        let params: ParamsFn = unsafe { std::mem::transmute(sym(c"magnepad_model_params")?) };
++        let reshape: ReshapeFn = unsafe { std::mem::transmute(sym(c"magnepad_model_reshape")?) };
++
++        // Inertia, if the model has it in the version niri knows; else the pointer never glides.
++        let glide = match sym(c"magnepad_model_glide_abi") {
++            Err(_) => None,
++            Ok(p) => {
++                let abi: AbiFn = unsafe { std::mem::transmute(p) };
++                match unsafe { abi() } {
++                    GLIDE_ABI => {
++                        let glide = sym(c"magnepad_model_glide")?;
++                        let at = sym(c"magnepad_model_glide_at")?;
++                        let glide: GlideFn = unsafe { std::mem::transmute(glide) };
++                        let at: GlideAtFn = unsafe { std::mem::transmute(at) };
++                        Some((glide, at))
++                    }
++                    abi => {
++                        warn!(
++                            "magnet: {path} has inertia interface {abi}, niri needs {GLIDE_ABI}: \
++                             no inertia"
++                        );
++                        None
++                    }
++                }
++            }
++        };
++
++        let mut n = 0;
++        let ptr = unsafe { params(&mut n) };
++        if ptr.is_null() || n > MAX_PARAMS {
++            return Err(format!("{path} has no parameter list or more than {MAX_PARAMS}"));
++        }
++        // SAFETY: the model hands out a static array of n specs.
++        let raw = unsafe { std::slice::from_raw_parts(ptr, n) };
++        let mut specs = Vec::with_capacity(n);
++        for (i, s) in raw.iter().enumerate() {
++            let what = format!("#{i}");
++            let spec = unsafe {
++                Spec {
++                    name: string(s.name, &what)?,
++                    label: string(s.label, &what)?,
++                    help: string(s.help, &what)?,
++                    group: string(s.group, &what)?,
++                    min: s.min,
++                    max: s.max,
++                    step: s.step,
++                    default: s.default,
++                }
++            };
++            let ok = [spec.min, spec.max, spec.step, spec.default].iter().all(|v| v.is_finite())
++                && spec.min <= spec.default
++                && spec.default <= spec.max
++                && spec.step > 0.
++                && !spec.name.is_empty()
++                && spec.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
++                && !specs.iter().any(|o: &Spec| o.name == spec.name);
++            if !ok {
++                return Err(format!("{path}: bad parameter {:?}", spec.name));
++            }
++            specs.push(spec);
++        }
++
++        let model = Model {
++            path: path.to_owned(),
++            specs,
++            reshape,
++            glide,
++        };
++        self_test(&model).map_err(|e| format!("{path} failed its self-test: {e}"))?;
++        Ok(model)
++    }
++
++    /// Runs the model over a grid of positions and motions with its default, smallest and
++    /// largest parameters, all of which must pass the checks of every call.
++    fn self_test(model: &Model) -> Result<(), String> {
++        let rects = [
++            Rect { x: 100., y: 100., w: 20., h: 20. },
++            Rect { x: 0., y: 0., w: 4096., h: 10. },
++            Rect { x: 300., y: 50., w: 0., h: 0. },
++        ];
++        let defaults: Vec<f64> = model.specs.iter().map(|s| s.default).collect();
++        let mins: Vec<f64> = model.specs.iter().map(|s| s.min).collect();
++        let maxes: Vec<f64> = model.specs.iter().map(|s| s.max).collect();
++        let positions = [(110., 110.), (90., 104.), (119.9, 100.), (300., 50.), (-5., 5.), (2000., 900.)];
++        let deltas = [(0., 0.), (3., 0.), (0., -5.), (-0.5, 0.25), (40., 40.), (1e4, -1e4)];
++        let speeds = [0., 500., 1e5];
++        let n_rects = [0, rects.len()];
++        for values in [&defaults, &mins, &maxes] {
++            for &(x, y) in &positions {
++                for &(dx, dy) in &deltas {
++                    for &speed in &speeds {
++                        for &n in &n_rects {
++                            let input = Input {
++                                local: Vec2 { x, y },
++                                delta: Vec2 { x: dx, y: dy },
++                                speed,
++                                rects: rects.as_ptr(),
++                                n_rects: n,
++                                params: values.as_ptr(),
++                                n_params: values.len(),
++                            };
++                            model.call(&input, n)?;
++                        }
++                    }
++                }
++            }
++        }
++        // Many targets must stay cheap.
++        let many = vec![Rect { x: 1., y: 1., w: 1., h: 1. }; MAX_RECTS];
++        let input = Input {
++            local: Vec2 { x: 500., y: 500. },
++            delta: Vec2 { x: 1., y: 1. },
++            speed: 0.,
++            rects: many.as_ptr(),
++            n_rects: many.len(),
++            params: defaults.as_ptr(),
++            n_params: defaults.len(),
++        };
++        model.call(&input, many.len())?;
++
++        // Glides start where the pointer is and end in time, whatever the flick.
++        if model.has_glide() {
++            let velocities = [(0., 0.), (800., 0.), (-3000., 2000.), (1e5, 1e5), (1e7, 0.)];
++            for values in [&defaults, &mins, &maxes] {
++                for &(x, y) in &positions {
++                    for &(vx, vy) in &velocities {
++                        for n in [0, rects.len(), many.len()] {
++                            let rects = if n == many.len() { &many[..] } else { &rects[..n] };
++                            let input = GlideInput {
++                                local: Vec2 { x, y },
++                                velocity: Vec2 { x: vx, y: vy },
++                                rects: rects.as_ptr(),
++                                n_rects: rects.len(),
++                                params: values.as_ptr(),
++                                n_params: values.len(),
++                            };
++                            let Some(plan) = model.glide(&input)? else {
++                                continue;
++                            };
++                            let at = model.glide_at(&plan, 0.)?;
++                            if at.offset.x.hypot(at.offset.y) > 1. {
++                                return Err(String::from("a glide jumps away from the pointer"));
++                            }
++                            let mut t = 0.;
++                            while t <= MAX_GLIDE_TIME {
++                                model.glide_at(&plan, t)?;
++                                t += 0.05;
++                            }
++                            if model.glide_at(&plan, MAX_GLIDE_TIME)?.done == 0 {
++                                return Err(format!("a glide goes on over {MAX_GLIDE_TIME} s"));
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        Ok(())
++    }
++}
+diff --git a/src/input/magnet/effect.rs b/src/input/magnet/effect.rs
+new file mode 100644
+index 0000000..b6d38ce
+--- /dev/null
++++ b/src/input/magnet/effect.rs
+@@ -0,0 +1,932 @@
++//! The pointer effect: a shader drawn over the target the pointer is in or pulled towards (a
++//! highlight behind the pointer, the pointer morphing into the target, ...), loaded from a file
++//! over IPC so that it can change without rebuilding niri.
++//!
++//! The file is the body of a GLSL ES 1.00 fragment shader that defines `vec4 effect(vec2 p)`:
++//! the premultiplied color at `p`, in output-local logical pixels. niri declares its inputs (see
++//! [`PRELUDE`]), animated here with springs, and a float uniform per parameter. Lines starting
++//! with `//@` declare:
++//!
++//! - `param NAME DEFAULT MIN MAX STEP | Label | Help`: a parameter, set over IPC like the model's;
++//! - `margin PX`: how far around the target (and the pointer, see below) the effect draws;
++//! - `around-pointer`: it draws around the pointer too, not only around the target;
++//! - `draws-pointer`: it draws the pointer itself; the arrow and hand cursors are then hidden
++//!   over windows with targets, and `mp_cursor` is 1;
++//! - `reads-screen`: it gets what is drawn under it, `vec4 screen(vec2 p)`, to redraw it (lift a
++//!   button's icon, put a highlight under it); the screen is copied whenever it's drawn again.
++//!
++//! Parameters named `rect_stiffness`, `rect_damping`, `inside_stiffness`, `inside_damping` and
++//! `fade_stiffness` tune the springs.
++//!
++//! An effect that draws the pointer as a circle says so with parameters named `size` (its
++//! diameter), `pointer_opacity` and `tone` (its grey, 0 black to 1 white), and `outline` if it has
++//! a ring of the opposite shade: while the effect shows nothing else, no target is near and no
++//! button is held, niri draws that circle itself, as a cursor, so that moving the pointer doesn't
++//! redraw the screen; the effect must draw the very same circle then.
++//!
++//! The effect is drawn again only when what it's given changes (or, for one that reads the
++//! screen, when what's under it does): inputs it doesn't mention in its source, such as
++//! `mp_time`, don't count, nor do they keep the springs running.
++
++use std::cell::{Cell, RefCell};
++use std::collections::HashMap;
++use std::time::Duration;
++
++use glam::{Mat3, Vec2};
++use smithay::backend::allocator::Fourcc;
++use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
++use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
++use smithay::backend::renderer::gles::{
++    ffi, GlesError, GlesFrame, GlesRenderer, GlesTexture, Uniform, UniformName, UniformType,
++};
++use smithay::backend::renderer::utils::CommitCounter;
++use smithay::backend::renderer::{Frame as _, FrameContext as _, Offscreen as _, Texture as _};
++use smithay::output::Output;
++use smithay::utils::user_data::UserDataMap;
++use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
++
++use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
++use crate::niri_render_elements;
++use crate::render_helpers::renderer::AsGlesFrame as _;
++use crate::render_helpers::shader_element::{ShaderProgram, ShaderRenderElement};
++use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
++
++const MAX_PARAMS: usize = 32;
++
++/// Declarations put before the effect's source.
++const PRELUDE: &str = "\
++precision highp float;
++
++#if defined(DEBUG_FLAGS)
++uniform float niri_tint;
++#endif
++
++uniform float niri_alpha;
++uniform float niri_scale;
++uniform vec2 niri_size;
++varying vec2 niri_v_coords;
++
++// Output-local logical pixels.
++uniform vec4 mp_area;        // what this draw covers: x, y, w, h
++uniform vec2 mp_pointer;     // the pointer
++uniform vec4 mp_rect;        // the target, animated: x, y, w, h
++uniform vec4 mp_target;      // the target as it is now; zero size when there's none
++uniform float mp_inside;     // animated to 1 inside a target, to 0 outside; may overshoot
++uniform float mp_pull;       // animated pull strength towards the target, 0 inside it
++uniform vec2 mp_pull_point;  // where the pull leads
++uniform float mp_visible;    // animated to 1 while there's a target, to 0 when there's none
++uniform float mp_cursor;     // 1 when the effect is to draw the pointer (the cursor is hidden)
++uniform float mp_time;       // seconds
++uniform float mp_press;      // animated to 1 while a pointer button is held, to 0 when released
++uniform vec2 mp_velocity;    // the pointer's velocity, px/s, smoothed; 0 when it's still
++
++#ifdef MP_READS_SCREEN
++uniform sampler2D mp_screen;
++uniform mat3 mp_screen_mat;
++
++// What is on screen at p, as drawn under the effect; only valid within mp_area.
++vec4 screen(vec2 p) {
++    vec2 uv = clamp((p - mp_area.xy) / mp_area.zw, vec2(0.0005), vec2(0.9995));
++    return texture2D(mp_screen, (mp_screen_mat * vec3(uv, 1.0)).xy);
++}
++#endif
++";
++
++const EPILOGUE: &str = "
++void main() {
++    vec4 color = effect(mp_area.xy + niri_v_coords * mp_area.zw);
++#if defined(DEBUG_FLAGS)
++    if (niri_tint == 1.0)
++        color = vec4(0.0, 0.2, 0.0, 0.2) + color * 0.8;
++#endif
++    gl_FragColor = color * niri_alpha;
++}
++";
++
++const INPUTS: [(&str, UniformType); 12] = [
++    ("mp_area", UniformType::_4f),
++    ("mp_pointer", UniformType::_2f),
++    ("mp_rect", UniformType::_4f),
++    ("mp_target", UniformType::_4f),
++    ("mp_inside", UniformType::_1f),
++    ("mp_pull", UniformType::_1f),
++    ("mp_pull_point", UniformType::_2f),
++    ("mp_visible", UniformType::_1f),
++    ("mp_cursor", UniformType::_1f),
++    ("mp_time", UniformType::_1f),
++    ("mp_press", UniformType::_1f),
++    ("mp_velocity", UniformType::_2f),
++];
++
++#[derive(Debug)]
++pub struct Effect {
++    pub path: String,
++    pub specs: Vec<Spec>,
++    margin: f64,
++    around_pointer: bool,
++    pub draws_pointer: bool,
++    reads_screen: bool,
++    /// Whether its source mentions these inputs at all.
++    uses_time: bool,
++    uses_velocity: bool,
++    uses_press: bool,
++}
++
++#[derive(Debug, Clone)]
++pub struct Spec {
++    pub name: String,
++    pub label: String,
++    pub help: String,
++    pub min: f64,
++    pub max: f64,
++    pub step: f64,
++    pub default: f64,
++}
++
++impl Effect {
++    pub fn parse(path: &str, src: &str) -> Result<Self, String> {
++        let mut effect = Effect {
++            path: path.to_owned(),
++            specs: Vec::new(),
++            margin: 8.,
++            around_pointer: false,
++            draws_pointer: false,
++            reads_screen: false,
++            uses_time: src.contains("mp_time"),
++            uses_velocity: src.contains("mp_velocity"),
++            uses_press: src.contains("mp_press"),
++        };
++        for (i, line) in src.lines().enumerate() {
++            let Some(rest) = line.trim_start().strip_prefix("//@") else {
++                continue;
++            };
++            let err = |what: &str| format!("{path}:{}: {what}", i + 1);
++            let (head, tail) = rest.split_once('|').unwrap_or((rest, ""));
++            let mut words = head.split_whitespace();
++            match words.next() {
++                Some("param") => {
++                    let name = words.next().ok_or_else(|| err("param without a name"))?;
++                    let nums = words
++                        .map(str::parse::<f64>)
++                        .collect::<Result<Vec<_>, _>>()
++                        .map_err(|_| err("param values must be numbers"))?;
++                    let [default, min, max, step] = nums[..] else {
++                        return Err(err("param needs NAME DEFAULT MIN MAX STEP"));
++                    };
++                    let ok_name = name.starts_with(|c: char| c.is_ascii_lowercase())
++                        && name
++                            .bytes()
++                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
++                        && !name.starts_with("mp_")
++                        && !name.starts_with("niri_")
++                        && !name.starts_with("gl_");
++                    if !ok_name {
++                        return Err(err(&format!(
++                            "bad param name {name:?}: lowercase letters, digits and _, \
++                             not starting with mp_, niri_ or gl_"
++                        )));
++                    }
++                    if effect.specs.iter().any(|s| s.name == name) {
++                        return Err(err(&format!("param {name} declared twice")));
++                    }
++                    let ok = [default, min, max, step].iter().all(|v| v.is_finite())
++                        && min <= default
++                        && default <= max
++                        && step > 0.;
++                    if !ok {
++                        return Err(err("param needs MIN <= DEFAULT <= MAX and STEP > 0"));
++                    }
++                    let mut texts = tail.split('|').map(str::trim);
++                    let label = texts.next().filter(|s| !s.is_empty()).unwrap_or(name);
++                    let help = texts.next().unwrap_or("");
++                    effect.specs.push(Spec {
++                        name: name.to_owned(),
++                        label: label.to_owned(),
++                        help: help.to_owned(),
++                        min,
++                        max,
++                        step,
++                        default,
++                    });
++                }
++                Some("margin") => {
++                    effect.margin = words
++                        .next()
++                        .and_then(|w| w.parse::<f64>().ok())
++                        .filter(|m| (0. ..=200.).contains(m))
++                        .ok_or_else(|| err("margin needs a number of pixels up to 200"))?;
++                }
++                Some("around-pointer") => effect.around_pointer = true,
++                Some("draws-pointer") => effect.draws_pointer = true,
++                Some("reads-screen") => effect.reads_screen = true,
++                Some(other) => return Err(err(&format!("unknown directive {other:?}"))),
++                None => (),
++            }
++        }
++        if effect.specs.len() > MAX_PARAMS {
++            return Err(format!("{path}: more than {MAX_PARAMS} params"));
++        }
++        Ok(effect)
++    }
++
++    fn source(&self, src: &str) -> String {
++        let mut full = String::new();
++        if self.reads_screen {
++            full += "#define MP_READS_SCREEN\n";
++        }
++        full += PRELUDE;
++        for s in &self.specs {
++            full += &format!("uniform float {};\n", s.name);
++        }
++        full += "#line 1\n";
++        full += src;
++        full += EPILOGUE;
++        full
++    }
++
++    pub fn compile(&self, renderer: &mut GlesRenderer, src: &str) -> Result<ShaderProgram, String> {
++        let src = self.source(src);
++        if let Some(log) = compile_log(renderer, &src) {
++            return Err(format!("{}: {log}", self.path));
++        }
++        let mut uniforms: Vec<_> = INPUTS
++            .iter()
++            .map(|(n, t)| UniformName::new(*n, *t))
++            .collect();
++        uniforms.extend(
++            self.specs
++                .iter()
++                .map(|s| UniformName::new(s.name.clone(), UniformType::_1f)),
++        );
++        let mut textures = vec![];
++        if self.reads_screen {
++            uniforms.push(UniformName::new("mp_screen_mat", UniformType::Matrix3x3));
++            textures.push("mp_screen");
++        }
++        ShaderProgram::compile(renderer, &src, &uniforms, &textures)
++            .map_err(|err| format!("{}: {err:?}", self.path))
++    }
++
++    pub fn value(&self, values: &[f64], name: &str, default: f64) -> f64 {
++        self.get(values, name).unwrap_or(default)
++    }
++
++    fn get(&self, values: &[f64], name: &str) -> Option<f64> {
++        self.specs
++            .iter()
++            .position(|s| s.name == name)
++            .and_then(|i| values.get(i).copied())
++    }
++
++    /// Whether a press shows in it.
++    pub fn uses_press(&self) -> bool {
++        self.uses_press
++    }
++
++    /// The circle the effect draws as the pointer, if it does (see the module's docs).
++    pub fn circle(&self, values: &[f64]) -> Option<Circle> {
++        if !self.draws_pointer {
++            return None;
++        }
++        Some(Circle {
++            diameter: self.get(values, "size")?,
++            opacity: self.get(values, "pointer_opacity")?,
++            tone: self.get(values, "tone")?,
++            outline: self.get(values, "outline").unwrap_or(0.),
++        })
++    }
++}
++
++/// The pointer as a circle, as an effect draws it: `coverage()` of its edge, the grey at
++/// `opacity`, and the ring of the opposite shade just inside the edge at `outline * 0.6`.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct Circle {
++    pub diameter: f64,
++    pub opacity: f64,
++    pub tone: f64,
++    pub outline: f64,
++}
++
++impl Circle {
++    /// The circle as a cursor image at `scale`, centered: premultiplied ARGB, and its hotspot.
++    pub fn image(&self, scale: i32) -> (MemoryRenderBuffer, Point<i32, Buffer>) {
++        let s = f64::from(scale.max(1));
++        let r = (self.diameter * 0.5).max(0.);
++        let half = ((r + 2.) * s).ceil() as i32;
++        let side = 2 * half;
++        let coverage = |d: f64| (0.5 - d * s).clamp(0., 1.);
++        let tone = self.tone.clamp(0., 1.);
++        let ring = if tone > 0.5 { 0. } else { 1. };
++        let mut pixels = Vec::with_capacity((side * side * 4) as usize);
++        for y in 0..side {
++            for x in 0..side {
++                let dx = (f64::from(x) + 0.5 - f64::from(half)) / s;
++                let dy = (f64::from(y) + 0.5 - f64::from(half)) / s;
++                let d = dx.hypot(dy) - r;
++                let a = self.opacity.clamp(0., 1.) * coverage(d);
++                let oa = (self.outline * 0.6).clamp(0., 1.) * coverage((d + 0.5).abs() - 0.5);
++                let grey = tone * a * (1. - oa) + ring * oa;
++                let alpha = a * (1. - oa) + oa;
++                let byte = |v: f64| (v.clamp(0., 1.) * 255.).round() as u8;
++                // Argb8888 is little-endian: B, G, R, A.
++                pixels.extend_from_slice(&[byte(grey), byte(grey), byte(grey), byte(alpha)]);
++            }
++        }
++        let buffer = MemoryRenderBuffer::from_slice(
++            &pixels,
++            Fourcc::Argb8888,
++            (side, side),
++            scale.max(1),
++            Transform::Normal,
++            None,
++        );
++        (buffer, Point::from((half, half)))
++    }
++}
++
++/// Compiles the fragment shader alone for the compiler's message, which niri doesn't keep;
++/// `None` when it compiles.
++fn compile_log(renderer: &mut GlesRenderer, src: &str) -> Option<String> {
++    let src = format!("#version 100\n{src}");
++    renderer
++        .with_context(|gl| unsafe {
++            let shader = gl.CreateShader(ffi::FRAGMENT_SHADER);
++            let ptr = src.as_ptr() as *const ffi::types::GLchar;
++            let len = src.len() as ffi::types::GLint;
++            gl.ShaderSource(shader, 1, &ptr, &len);
++            gl.CompileShader(shader);
++            let mut status = 0;
++            gl.GetShaderiv(shader, ffi::COMPILE_STATUS, &mut status);
++            let log = (status == ffi::FALSE as ffi::types::GLint).then(|| {
++                let mut n = 0;
++                gl.GetShaderiv(shader, ffi::INFO_LOG_LENGTH, &mut n);
++                let mut buf = vec![0u8; n.max(1) as usize];
++                gl.GetShaderInfoLog(
++                    shader,
++                    n.max(1),
++                    std::ptr::null_mut(),
++                    buf.as_mut_ptr() as *mut ffi::types::GLchar,
++                );
++                let log = String::from_utf8_lossy(&buf);
++                let log = log.trim_end_matches('\0').trim();
++                if log.is_empty() {
++                    String::from("doesn't compile")
++                } else {
++                    log.to_owned()
++                }
++            });
++            gl.DeleteShader(shader);
++            log
++        })
++        .ok()
++        .flatten()
++}
++
++/// Installs the effect's program, or removes it.
++pub fn set_program(renderer: &mut GlesRenderer, program: Option<ShaderProgram>) {
++    if let Some(prev) = Shaders::get(renderer).replace_magnet_effect_program(program) {
++        if let Err(err) = prev.destroy(renderer) {
++            warn!("error destroying the previous magnet effect shader: {err:?}");
++        }
++    }
++}
++
++#[derive(Debug, Default, Clone, Copy)]
++struct Spring {
++    x: f64,
++    v: f64,
++}
++
++impl Spring {
++    fn step(&mut self, goal: f64, dt: f64, stiffness: f64, damping: f64) {
++        // Semi-implicit Euler in steps of at most 4 ms, stable for any stiffness we allow.
++        let n = (dt / 0.004).ceil().max(1.);
++        let h = dt / n;
++        let c = 2. * stiffness.sqrt() * damping;
++        for _ in 0..n as usize {
++            self.v += (stiffness * (goal - self.x) - c * self.v) * h;
++            self.x += self.v * h;
++        }
++    }
++
++    fn snap(&mut self, goal: f64) {
++        self.x = goal;
++        self.v = 0.;
++    }
++
++    fn settled(&self, goal: f64, eps: f64) -> bool {
++        (goal - self.x).abs() < eps && self.v.abs() < eps * 10.
++    }
++}
++
++/// What the effect should show this frame, before animating.
++#[derive(Debug, Default, Clone, Copy)]
++pub struct Goal {
++    /// Output-local pointer position.
++    pub pointer: Point<f64, Logical>,
++    /// Output-local target rect: x, y, w, h.
++    pub target: Option<[f64; 4]>,
++    pub inside: bool,
++    pub pull: f64,
++    pub pull_point: [f64; 2],
++    /// The effect draws the pointer instead of the cursor.
++    pub draws_pointer: bool,
++    /// A pointer button is held.
++    pub pressed: bool,
++}
++
++/// How quickly the pointer's velocity follows its motion, seconds.
++const VELOCITY_SMOOTHING: f64 = 0.035;
++
++/// Below this the target's springs show nothing.
++const SHOWN: f64 = 0.003;
++
++/// The animated state of the effect, on the output with the pointer.
++#[derive(Debug, Default)]
++pub struct Anim {
++    pub output: Option<Output>,
++    last: Option<Duration>,
++    goal: Goal,
++    rect: [Spring; 4],
++    inside: Spring,
++    pull: Spring,
++    visible: Spring,
++    press: Spring,
++    /// The pointer's smoothed velocity and where it was on the last frame.
++    velocity: [f64; 2],
++    last_pointer: Option<Point<f64, Logical>>,
++    pub animating: bool,
++    /// niri draws the pointer's circle as a cursor (see the module's docs), and the effect isn't
++    /// drawn.
++    static_pointer: bool,
++    /// Identity of the drawn element for effects that read the screen, which keep their copy
++    /// of it between frames, and a counter of the times what it's given changed, for its damage.
++    screen_id: Option<Id>,
++    commit: Cell<CommitCounter>,
++    /// What it was last drawn with, to tell whether that changed.
++    drawn: RefCell<Option<Vec<f32>>>,
++    /// The element of an effect that doesn't read the screen, kept so that its damage is only
++    /// what changed.
++    plain: RefCell<Option<ShaderRenderElement>>,
++}
++
++impl Anim {
++    pub fn reset(&mut self) {
++        *self = Anim::default();
++    }
++
++    pub fn hides_cursor(&self, output: &Output) -> bool {
++        self.output.as_ref() == Some(output) && self.goal.draws_pointer
++    }
++
++    /// Whether niri draws the effect's circle as the cursor instead of drawing the effect.
++    pub fn static_pointer(&self) -> bool {
++        self.static_pointer
++    }
++
++    /// Moves the springs towards `goal` as of `now`.
++    pub fn update(
++        &mut self,
++        effect: &Effect,
++        values: &[f64],
++        goal: Goal,
++        now: Duration,
++        instantly: bool,
++    ) {
++        let real_dt = self.last.map(|t| now.saturating_sub(t).as_secs_f64());
++        let dt = real_dt.unwrap_or(0.).min(0.05);
++        self.last = Some(now);
++
++        // The pointer's velocity from where it was on the last frame; after a pause or a jump to
++        // another output it starts again from rest.
++        match (self.last_pointer, real_dt) {
++            (Some(last), Some(real_dt)) if real_dt > 0. && real_dt < 0.1 && !instantly => {
++                let raw = [
++                    (goal.pointer.x - last.x) / real_dt,
++                    (goal.pointer.y - last.y) / real_dt,
++                ];
++                let a = 1. - (-real_dt / VELOCITY_SMOOTHING).exp();
++                for (v, r) in self.velocity.iter_mut().zip(raw) {
++                    *v += (r - *v) * a;
++                }
++            }
++            (_, Some(real_dt)) if real_dt == 0. => (),
++            _ => self.velocity = [0., 0.],
++        }
++        if self.velocity[0].hypot(self.velocity[1]) < 1. {
++            self.velocity = [0., 0.];
++        }
++        self.last_pointer = Some(goal.pointer);
++        self.goal = goal;
++        self.screen_id.get_or_insert_with(Id::new);
++
++        let value = |name, default| effect.value(values, name, default);
++        let (rect_k, rect_d) = (value("rect_stiffness", 650.), value("rect_damping", 0.85));
++        let (in_k, in_d) = (
++            value("inside_stiffness", 300.),
++            value("inside_damping", 0.6),
++        );
++        let fade_k = value("fade_stiffness", 700.);
++        let (press_k, press_d) = (
++            value("press_stiffness", 1200.),
++            value("press_damping", 0.55),
++        );
++        let press = if goal.pressed { 1. } else { 0. };
++
++        let inside = if goal.inside { 1. } else { 0. };
++        let visible = if goal.target.is_some() { 1. } else { 0. };
++        let pull = if goal.inside { 0. } else { goal.pull };
++
++        if let Some(target) = goal.target {
++            // Nothing shown yet: start at the target instead of sliding from the last one.
++            let fresh = self.visible.x < 0.02 && self.inside.x < 0.02;
++            for (s, t) in self.rect.iter_mut().zip(target) {
++                if fresh || instantly {
++                    s.snap(t);
++                } else {
++                    s.step(t, dt, rect_k, rect_d);
++                }
++            }
++        }
++        if instantly {
++            self.inside.snap(inside);
++            self.pull.snap(pull);
++            self.visible.snap(visible);
++            self.press.snap(press);
++        } else {
++            self.press.step(press, dt, press_k, press_d);
++            // Leaving is quicker and doesn't bounce.
++            if goal.inside {
++                self.inside.step(inside, dt, in_k, in_d);
++            } else {
++                self.inside.step(inside, dt, in_k * 1.25, in_d.max(0.85));
++            }
++            self.pull.step(pull, dt, fade_k, 1.);
++            self.visible.step(visible, dt, fade_k, 1.);
++        }
++
++        // Pressing and the velocity only take frames while they show: the effect uses them and
++        // draws something. A press nobody sees is over at once rather than going on unseen.
++        let shown = self.visible.x.max(self.inside.x).max(self.pull.x) > SHOWN;
++        let drawn = goal.draws_pointer || shown;
++        let press_shows = effect.uses_press && drawn;
++        if !press_shows {
++            self.press.snap(press);
++        }
++        let velocity_shows = effect.uses_velocity && drawn;
++
++        let rect_settled = match goal.target {
++            Some(t) => self.rect.iter().zip(t).all(|(s, t)| s.settled(t, 0.05)),
++            None => true,
++        };
++        self.animating = !(rect_settled
++            && self.inside.settled(inside, 0.002)
++            && self.pull.settled(pull, 0.002)
++            && self.visible.settled(visible, 0.002)
++            && self.press.settled(press, 0.002)
++            && (!velocity_shows || self.velocity == [0., 0.]));
++
++        // All the effect would draw is the pointer's circle, at rest.
++        self.static_pointer = goal.draws_pointer
++            && goal.target.is_none()
++            && !shown
++            && !goal.pressed
++            && self.press.settled(0., 0.002)
++            && effect.circle(values).is_some();
++    }
++
++    pub fn render(
++        &self,
++        effect: &Effect,
++        values: &[f64],
++        output_size: Size<f64, Logical>,
++        scale: f64,
++        time: Duration,
++    ) -> Option<MagnetEffectRenderElement> {
++        if self.static_pointer {
++            return None;
++        }
++        let goal = &self.goal;
++        let shown = self.visible.x.max(self.inside.x).max(self.pull.x);
++        let m = effect.margin;
++        let [x, y, w, h] = self.rect.map(|s| s.x);
++
++        let mut area: Option<Rectangle<f64, Logical>> = None;
++        let mut add = |r: Rectangle<f64, Logical>| {
++            area = Some(area.map_or(r, |a| a.merge(r)));
++        };
++        if shown > SHOWN {
++            // The animated rect, and the target itself, which it may still be sliding towards.
++            for [x, y, w, h] in [[x, y, w, h]].into_iter().chain(goal.target) {
++                add(Rectangle::new(
++                    Point::from((x - m, y - m)),
++                    Size::from((w + 2. * m, h + 2. * m)),
++                ));
++            }
++        }
++        if goal.draws_pointer || (effect.around_pointer && shown > SHOWN) {
++            let p = goal.pointer;
++            add(Rectangle::new(
++                Point::from((p.x - m, p.y - m)),
++                Size::from((2. * m, 2. * m)),
++            ));
++        }
++        let area = area?.intersection(Rectangle::from_size(output_size))?;
++        // Whole pixels, so that the shader's coordinates match the screen's.
++        let area = area.to_physical_precise_round(scale).to_logical(scale);
++        if area.size.w <= 0. || area.size.h <= 0. {
++            return None;
++        }
++
++        let f = |v: f64| v as f32;
++        let target = goal.target.unwrap_or_default();
++
++        // Drawn again only if what it's drawn with changed.
++        let mut key = vec![
++            f(area.loc.x),
++            f(area.loc.y),
++            f(area.size.w),
++            f(area.size.h),
++            f(scale),
++            f(goal.pointer.x),
++            f(goal.pointer.y),
++            f(x),
++            f(y),
++            f(w),
++            f(h),
++            f(self.inside.x),
++            f(self.pull.x.max(0.)),
++            f(goal.pull_point[0]),
++            f(goal.pull_point[1]),
++            f(self.visible.x.clamp(0., 1.)),
++            if goal.draws_pointer { 1. } else { 0. },
++        ];
++        key.extend(target.map(f));
++        if effect.uses_time {
++            key.push(f(time.as_secs_f64() % 3600.));
++        }
++        if effect.uses_press {
++            key.push(f(self.press.x));
++        }
++        if effect.uses_velocity {
++            key.extend([f(self.velocity[0]), f(self.velocity[1])]);
++        }
++        key.extend(values.iter().map(|v| f(*v)));
++        let changed = self.drawn.borrow().as_ref() != Some(&key);
++        if changed {
++            let mut commit = self.commit.get();
++            commit.increment();
++            self.commit.set(commit);
++            *self.drawn.borrow_mut() = Some(key);
++        }
++
++        let mut uniforms = vec![
++            Uniform::new(
++                "mp_area",
++                [f(area.loc.x), f(area.loc.y), f(area.size.w), f(area.size.h)],
++            ),
++            Uniform::new("mp_pointer", (f(goal.pointer.x), f(goal.pointer.y))),
++            Uniform::new("mp_rect", [f(x), f(y), f(w), f(h)]),
++            Uniform::new("mp_target", target.map(f)),
++            Uniform::new("mp_inside", f(self.inside.x)),
++            Uniform::new("mp_pull", f(self.pull.x.max(0.))),
++            Uniform::new(
++                "mp_pull_point",
++                (f(goal.pull_point[0]), f(goal.pull_point[1])),
++            ),
++            Uniform::new("mp_visible", f(self.visible.x.clamp(0., 1.))),
++            Uniform::new("mp_cursor", if goal.draws_pointer { 1f32 } else { 0. }),
++            Uniform::new("mp_time", f(time.as_secs_f64() % 3600.)),
++            Uniform::new("mp_press", f(self.press.x)),
++            Uniform::new("mp_velocity", (f(self.velocity[0]), f(self.velocity[1]))),
++        ];
++        uniforms.extend(
++            effect
++                .specs
++                .iter()
++                .zip(values)
++                .map(|(s, v)| Uniform::new(s.name.clone(), f(*v))),
++        );
++
++        if effect.reads_screen {
++            return Some(
++                ScreenEffectElement {
++                    id: self.screen_id.clone().unwrap_or_else(Id::new),
++                    commit: self.commit.get(),
++                    area,
++                    scale,
++                    uniforms,
++                }
++                .into(),
++            );
++        }
++        let mut plain = self.plain.borrow_mut();
++        match plain.as_mut() {
++            Some(_) if !changed => (),
++            Some(elem) => elem.update(
++                area.size,
++                None,
++                scale as f32,
++                1.,
++                uniforms.into(),
++                Default::default(),
++            ),
++            None => {
++                *plain = Some(ShaderRenderElement::new(
++                    ProgramType::MagnetEffect,
++                    area.size,
++                    None,
++                    scale as f32,
++                    1.,
++                    uniforms.into(),
++                    Default::default(),
++                    Kind::Unspecified,
++                ))
++            }
++        }
++        let elem = plain.clone()?.with_location(area.loc);
++        Some(elem.into())
++    }
++}
++
++niri_render_elements! {
++    MagnetEffectRenderElement => {
++        Plain = ShaderRenderElement,
++        Screen = ScreenEffectElement,
++    }
++}
++
++/// The effect of a shader that reads the screen: before drawing, what is drawn under it so far
++/// is copied into a texture the shader samples (as niri's blur does).
++#[derive(Debug)]
++pub struct ScreenEffectElement {
++    id: Id,
++    commit: CommitCounter,
++    /// Output-local.
++    area: Rectangle<f64, Logical>,
++    scale: f64,
++    uniforms: Vec<Uniform<'static>>,
++}
++
++/// The copy of the screen, kept by the renderer for the element.
++type ScreenCopy = RefCell<Option<GlesTexture>>;
++
++impl Element for ScreenEffectElement {
++    fn id(&self) -> &Id {
++        &self.id
++    }
++
++    fn current_commit(&self) -> CommitCounter {
++        self.commit
++    }
++
++    fn src(&self) -> Rectangle<f64, Buffer> {
++        // As ShaderRenderElement, which draws it.
++        Rectangle::from_size(Size::from((1., 1.)))
++    }
++
++    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
++        self.area.to_physical_precise_round(scale)
++    }
++
++    fn is_framebuffer_effect(&self) -> bool {
++        true
++    }
++}
++
++impl RenderElement<GlesRenderer> for ScreenEffectElement {
++    fn capture_framebuffer(
++        &self,
++        frame: &mut GlesFrame<'_, '_>,
++        _src: Rectangle<f64, Buffer>,
++        dst: Rectangle<i32, Physical>,
++        cache: &UserDataMap,
++    ) -> Result<(), GlesError> {
++        let output_rect = Rectangle::from_size(frame.output_size());
++        let transform = frame.transformation();
++        let copy = cache.get_or_insert::<ScreenCopy, _>(|| RefCell::new(None));
++        let mut copy = copy.borrow_mut();
++
++        // The area is within the output, but rounding can poke out by a pixel.
++        let Some(dst) = dst.intersection(output_rect) else {
++            *copy = None;
++            return Ok(());
++        };
++        let dst = transform.transform_rect_in(dst, &output_rect.size);
++        let size = dst.size.to_logical(1).to_buffer(1, Transform::Normal);
++
++        if copy.as_ref().is_some_and(|t| t.size() != size) {
++            *copy = None;
++        }
++        let texture = match &*copy {
++            Some(t) => t.clone(),
++            None => {
++                let mut guard = frame.renderer();
++                let t = guard.as_mut().create_buffer(Fourcc::Abgr8888, size)?;
++                copy.insert(t).clone()
++            }
++        };
++
++        // As in FramebufferEffectElement: blit, without the frame's own state changing.
++        frame.with_context(|gl| unsafe {
++            while gl.GetError() != ffi::NO_ERROR {}
++            let mut current_fbo = 0i32;
++            gl.GetIntegerv(ffi::DRAW_FRAMEBUFFER_BINDING, &mut current_fbo as *mut _);
++            gl.Disable(ffi::SCISSOR_TEST);
++            let mut fbo = 0;
++            gl.GenFramebuffers(1, &mut fbo as *mut _);
++            gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, fbo);
++            gl.FramebufferTexture2D(
++                ffi::DRAW_FRAMEBUFFER,
++                ffi::COLOR_ATTACHMENT0,
++                ffi::TEXTURE_2D,
++                texture.tex_id(),
++                0,
++            );
++            gl.BlitFramebuffer(
++                dst.loc.x,
++                dst.loc.y,
++                dst.loc.x + dst.size.w,
++                dst.loc.y + dst.size.h,
++                0,
++                0,
++                size.w,
++                size.h,
++                ffi::COLOR_BUFFER_BIT,
++                ffi::NEAREST,
++            );
++            gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
++            gl.Enable(ffi::SCISSOR_TEST);
++            gl.DeleteFramebuffers(1, &mut fbo as *mut _);
++            if gl.GetError() != ffi::NO_ERROR {
++                Err(GlesError::BlitError)
++            } else {
++                Ok(())
++            }
++        })?
++    }
++
++    fn draw(
++        &self,
++        frame: &mut GlesFrame<'_, '_>,
++        src: Rectangle<f64, Buffer>,
++        dst: Rectangle<i32, Physical>,
++        damage: &[Rectangle<i32, Physical>],
++        opaque_regions: &[Rectangle<i32, Physical>],
++        cache: Option<&UserDataMap>,
++    ) -> Result<(), GlesError> {
++        let texture = cache
++            .and_then(|c| c.get::<ScreenCopy>())
++            .and_then(|c| c.borrow().clone());
++        let Some(texture) = texture else {
++            return Ok(());
++        };
++        // The copy is in the frame's orientation; map the area's coordinates into it.
++        let transform = frame.transformation().invert();
++        let to_copy = Mat3::from_translation(Vec2::new(0.5, 0.5))
++            * Mat3::from_cols_array(transform.matrix().as_ref())
++            * Mat3::from_translation(Vec2::new(-0.5, -0.5));
++        let mut uniforms = self.uniforms.clone();
++        uniforms.push(mat3_uniform("mp_screen_mat", to_copy));
++        let elem = ShaderRenderElement::new(
++            ProgramType::MagnetEffect,
++            self.area.size,
++            None,
++            self.scale as f32,
++            1.,
++            uniforms.into(),
++            HashMap::from([(String::from("mp_screen"), texture)]),
++            Kind::Unspecified,
++        )
++        .with_location(self.area.loc);
++        RenderElement::<GlesRenderer>::draw(&elem, frame, src, dst, damage, opaque_regions, None)
++    }
++}
++
++impl<'render> RenderElement<TtyRenderer<'render>> for ScreenEffectElement {
++    fn capture_framebuffer(
++        &self,
++        frame: &mut TtyFrame<'_, '_, '_>,
++        src: Rectangle<f64, Buffer>,
++        dst: Rectangle<i32, Physical>,
++        cache: &UserDataMap,
++    ) -> Result<(), TtyRendererError<'render>> {
++        let frame = frame.as_gles_frame();
++        RenderElement::<GlesRenderer>::capture_framebuffer(self, frame, src, dst, cache)?;
++        Ok(())
++    }
++
++    fn draw(
++        &self,
++        frame: &mut TtyFrame<'_, '_, '_>,
++        src: Rectangle<f64, Buffer>,
++        dst: Rectangle<i32, Physical>,
++        damage: &[Rectangle<i32, Physical>],
++        opaque_regions: &[Rectangle<i32, Physical>],
++        cache: Option<&UserDataMap>,
++    ) -> Result<(), TtyRendererError<'render>> {
++        let frame = frame.as_gles_frame();
++        RenderElement::<GlesRenderer>::draw(self, frame, src, dst, damage, opaque_regions, cache)?;
++        Ok(())
++    }
++}
+diff --git a/src/input/magnet/glide.rs b/src/input/magnet/glide.rs
+new file mode 100644
+index 0000000..6832202
+--- /dev/null
++++ b/src/input/magnet/glide.rs
+@@ -0,0 +1,256 @@
++//! Inertia: a touchpad flick keeps the pointer gliding for a moment after the finger lifts, as on
++//! the iPad. Whether it glides, how far and where it lands is up to the model (its inertia
++//! interface, if it has one); niri tells the lift, moves the pointer, and stops the glide on any
++//! input, at the output's edge, or when the model returns something it mustn't (the model is then
++//! dropped, as for a bad motion).
++//!
++//! libinput doesn't say when a finger lifts. Motion stopping at once while the pointer was fast
++//! is taken for it: a finger coming to rest slows down first. Any pointer input stops the glide.
++
++use std::any::Any;
++use std::time::{Duration, Instant};
++
++use calloop::timer::{TimeoutAction, Timer};
++use calloop::RegistrationToken;
++use smithay::backend::input::Device;
++use smithay::utils::{Logical, Point};
++use smithay::wayland::pointer_constraints::with_pointer_constraint;
++
++use super::{in_popup, mod_held, model};
++use crate::layout::HitType;
++use crate::niri::State;
++
++/// No touchpad motion for this long after a fast one means the finger lifted.
++const LIFT_GAP: Duration = Duration::from_millis(30);
++/// How often the gliding pointer moves.
++const TICK: Duration = Duration::from_millis(8);
++/// Weight of the newest motion in the velocity estimate.
++const SMOOTHING: f64 = 0.5;
++
++#[derive(Debug, Default)]
++pub struct Glide {
++    /// Smoothed velocity of the pointer's last motion, logical pixels per second.
++    velocity: Point<f64, Logical>,
++    last_usec: Option<u64>,
++    last_motion: Option<Instant>,
++    /// The last motion came from a touchpad.
++    touchpad: bool,
++    active: Option<Active>,
++    timer: Option<RegistrationToken>,
++}
++
++#[derive(Debug, Clone, Copy)]
++struct Active {
++    start: Point<f64, Logical>,
++    plan: model::GlidePlan,
++    began: Instant,
++}
++
++impl State {
++    /// For every pointer motion, with the delta it moves the pointer by: stops a glide, and for
++    /// touchpad motion with a model that glides, keeps its velocity and watches for the lift.
++    pub fn magnet_glide_on_motion<D: Device + 'static>(
++        &mut self,
++        device: &D,
++        delta: Point<f64, Logical>,
++        time_usec: u64,
++    ) {
++        let touchpad = (device as &dyn Any)
++            .downcast_ref::<input::Device>()
++            .is_some_and(|d| d.config_tap_finger_count() > 0);
++        let glides = self
++            .niri
++            .magnet
++            .model
++            .as_ref()
++            .is_some_and(|m| m.has_glide());
++        let glide = &mut self.niri.magnet.glide;
++        glide.active = None;
++        glide.touchpad = touchpad;
++        let dt = glide
++            .last_usec
++            .map(|t| time_usec.saturating_sub(t) as f64 / 1e6)
++            .filter(|dt| *dt > 0. && *dt < 0.1);
++        glide.last_usec = Some(time_usec);
++        glide.velocity = match dt {
++            Some(dt) => {
++                let dt = dt.max(0.002);
++                let v = glide.velocity;
++                Point::from((
++                    v.x + (delta.x / dt - v.x) * SMOOTHING,
++                    v.y + (delta.y / dt - v.y) * SMOOTHING,
++                ))
++            }
++            None => Point::from((0., 0.)),
++        };
++        glide.last_motion = Some(Instant::now());
++        if !touchpad || !glides || glide.timer.is_some() {
++            return;
++        }
++        let token = self
++            .niri
++            .event_loop
++            .insert_source(Timer::from_duration(LIFT_GAP), |_, _, state| {
++                state.magnet_glide_tick()
++            })
++            .unwrap();
++        self.niri.magnet.glide.timer = Some(token);
++    }
++
++    /// Stops a glide: a button, a scroll. The motion before it is forgotten too, so that the
++    /// next tick doesn't take it for a lift and start gliding again.
++    pub fn magnet_glide_stop(&mut self) {
++        let glide = &mut self.niri.magnet.glide;
++        glide.active = None;
++        glide.last_motion = None;
++        glide.velocity = Point::from((0., 0.));
++    }
++
++    fn magnet_glide_tick(&mut self) -> TimeoutAction {
++        let now = Instant::now();
++        let glide = &self.niri.magnet.glide;
++        let action = if let Some(active) = glide.active {
++            self.magnet_glide_step(active, now)
++        } else if let Some(since) = glide.last_motion.map(|t| now - t) {
++            if since < LIFT_GAP {
++                TimeoutAction::ToDuration(LIFT_GAP - since)
++            } else if let Some(active) = self.magnet_glide_start(now) {
++                self.niri.magnet.glide.active = Some(active);
++                TimeoutAction::ToDuration(TICK)
++            } else {
++                TimeoutAction::Drop
++            }
++        } else {
++            TimeoutAction::Drop
++        };
++        if matches!(action, TimeoutAction::Drop) {
++            let glide = &mut self.niri.magnet.glide;
++            glide.timer = None;
++            glide.active = None;
++        }
++        action
++    }
++
++    /// The glide after a lift, if nothing is in the way and the model glides.
++    fn magnet_glide_start(&mut self, now: Instant) -> Option<Active> {
++        let magnet = &self.niri.magnet;
++        if !magnet.enabled
++            || !magnet.glide.touchpad
++            || !magnet.pressed.is_empty()
++            || mod_held(&self.niri, &self.backend)
++            || self.niri.layout.is_overview_open()
++        {
++            return None;
++        }
++
++        // Not with the pointer locked or confined (a game).
++        let pointer = self.niri.seat.get_pointer().unwrap();
++        if let Some((surface, _)) = &self.niri.pointer_contents.surface {
++            let mut constrained = false;
++            with_pointer_constraint(surface, &pointer, |c| {
++                constrained = c.is_some_and(|c| c.is_active());
++            });
++            if constrained {
++                return None;
++            }
++        }
++
++        let start = pointer.current_location();
++        let (origin, rects) = self.magnet_glide_targets(start).unwrap_or_default();
++        let local = start - origin;
++        let magnet = &self.niri.magnet;
++        let model = magnet.model.as_ref()?;
++        let v = magnet.glide.velocity;
++        let input = model::GlideInput {
++            local: model::Vec2 {
++                x: local.x,
++                y: local.y,
++            },
++            velocity: model::Vec2 { x: v.x, y: v.y },
++            rects: rects.as_ptr(),
++            n_rects: rects.len(),
++            params: magnet.values.as_ptr(),
++            n_params: magnet.values.len(),
++        };
++        match model.glide(&input) {
++            Ok(plan) => plan.map(|plan| Active {
++                start,
++                plan,
++                began: now,
++            }),
++            Err(err) => {
++                self.niri.magnet.model_failed(err);
++                None
++            }
++        }
++    }
++
++    /// The targets a glide from `start` can land on (of the window under it, unless it's over
++    /// one of the window's popups) and the global position of their coordinates' origin.
++    fn magnet_glide_targets(
++        &self,
++        start: Point<f64, Logical>,
++    ) -> Option<(Point<f64, Logical>, Vec<model::Rect>)> {
++        let under = self.niri.contents_under(start);
++        let (Some(output), Some((window, HitType::Input { win_pos }))) =
++            (under.output.as_ref(), under.window.as_ref())
++        else {
++            return None;
++        };
++        if under
++            .surface
++            .as_ref()
++            .is_some_and(|(s, _)| in_popup(window, s))
++        {
++            return None;
++        }
++        let (_, mapped) = self
++            .niri
++            .layout
++            .windows()
++            .find(|(_, m)| m.window == *window)?;
++        let (space, rects) = self.niri.magnet.targets.get(&mapped.id().get())?;
++        let output_geo = self.niri.global_space.output_geometry(output)?;
++        let mut origin = output_geo.loc.to_f64() + *win_pos;
++        if *space == niri_ipc::MagnetSpace::Geometry {
++            origin += window.geometry().loc.to_f64();
++        }
++        Some((origin, rects.clone()))
++    }
++
++    /// Moves the gliding pointer to where the model says it is by now; drops the timer once
++    /// the glide is over.
++    fn magnet_glide_step(&mut self, active: Active, now: Instant) -> TimeoutAction {
++        let t = (now - active.began).as_secs_f64();
++        let Some(model) = self.niri.magnet.model.as_ref() else {
++            return TimeoutAction::Drop;
++        };
++        let at = match model.glide_at(&active.plan, t) {
++            Ok(at) => at,
++            Err(err) => {
++                self.niri.magnet.model_failed(err);
++                return TimeoutAction::Drop;
++            }
++        };
++        let mut pos = active.start + Point::from((at.offset.x, at.offset.y));
++        // It stays on the output it started on, stopping at its edge.
++        let mut edge = false;
++        if let Some(geo) = self
++            .niri
++            .output_under(active.start)
++            .and_then(|(o, _)| self.niri.global_space.output_geometry(o))
++        {
++            let geo = geo.to_f64();
++            let x = pos.x.clamp(geo.loc.x, geo.loc.x + geo.size.w - 1.);
++            let y = pos.y.clamp(geo.loc.y, geo.loc.y + geo.size.h - 1.);
++            edge = x != pos.x || y != pos.y;
++            pos = Point::from((x, y));
++        }
++        self.move_cursor(pos);
++        if at.done != 0 || edge {
++            TimeoutAction::Drop
++        } else {
++            TimeoutAction::ToDuration(TICK)
++        }
++    }
++}
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index f1ad493..b81606e 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -56,6 +56,7 @@ use crate::utils::spawning::{spawn, spawn_sh};
+ use crate::utils::{center, get_monotonic_time, CastSessionId, ResizeEdge};
+ 
+ pub mod backend_ext;
++pub mod magnet;
+ pub mod move_grab;
+ pub mod pick_color_grab;
+ pub mod pick_window_grab;
+@@ -2385,7 +2386,7 @@ impl State {
+         }
+     }
+ 
+-    fn on_pointer_motion<I: InputBackend>(&mut self, event: I::PointerMotionEvent) {
++    fn on_pointer_motion<I: InputBackend + 'static>(&mut self, event: I::PointerMotionEvent) {
+         let was_inside_hot_corner = self.niri.pointer_inside_hot_corner;
+         // Any of the early returns here mean that the pointer is not inside the hot corner.
+         self.niri.pointer_inside_hot_corner = false;
+@@ -2402,7 +2403,9 @@ impl State {
+         let pos = pointer.current_location();
+ 
+         // We have an output, so we can compute the new location and focus.
+-        let mut new_pos = pos + event.delta();
++        let delta = self.magnet_delta(&event.device(), pos, event.delta(), event.time());
++        self.magnet_glide_on_motion(&event.device(), delta, event.time());
++        let mut new_pos = pos + delta;
+ 
+         // We received an event for the regular pointer, so show it now.
+         self.niri.pointer_visibility = PointerVisibility::Visible;
+@@ -2744,6 +2747,8 @@ impl State {
+ 
+         let button_state = event.state();
+ 
++        self.magnet_on_button(button_code, button_state == ButtonState::Pressed);
++
+         let mod_key = self.backend.mod_key(&self.niri.config.borrow());
+ 
+         // Ignore release events for mouse clicks that triggered a bind.
+@@ -3060,6 +3065,8 @@ impl State {
+ 
+         let source = event.source();
+ 
++        self.magnet_on_scroll();
++
+         let mod_key = self.backend.mod_key(&self.niri.config.borrow());
+ 
+         // We received an event for the regular pointer, so show it now. This is also needed for
+@@ -3739,6 +3746,8 @@ impl State {
+     }
+ 
+     fn on_gesture_swipe_begin<I: InputBackend>(&mut self, event: I::GestureSwipeBeginEvent) {
++        self.magnet_glide_stop();
++
+         if self.niri.window_mru_ui.is_open() {
+             // Don't start swipe gestures while in the MRU.
+             return;
+@@ -3940,6 +3949,8 @@ impl State {
+     }
+ 
+     fn on_gesture_pinch_begin<I: InputBackend>(&mut self, event: I::GesturePinchBeginEvent) {
++        self.magnet_glide_stop();
++
+         let serial = SERIAL_COUNTER.next_serial();
+         let pointer = self.niri.seat.get_pointer().unwrap();
+ 
+@@ -3994,6 +4005,9 @@ impl State {
+     }
+ 
+     fn on_gesture_hold_begin<I: InputBackend>(&mut self, event: I::GestureHoldBeginEvent) {
++        // Fingers on the touchpad stop a glide.
++        self.magnet_glide_stop();
++
+         let serial = SERIAL_COUNTER.next_serial();
+         let pointer = self.niri.seat.get_pointer().unwrap();
+ 
+diff --git a/src/ipc/client.rs b/src/ipc/client.rs
+index 40a58ef..5e89095 100644
+--- a/src/ipc/client.rs
++++ b/src/ipc/client.rs
+@@ -488,6 +488,9 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
+                         };
+                         println!("Config loaded {status}");
+                     }
++                    Event::MagnetTargetsStale { window_id } => {
++                        println!("Magnet targets stale: window {window_id}");
++                    }
+                     Event::ScreenshotCaptured { path } => {
+                         let mut parts = vec![];
+                         parts.push("copied to clipboard".to_string());
+diff --git a/src/ipc/server.rs b/src/ipc/server.rs
+index db71da6..64b1bc7 100644
+--- a/src/ipc/server.rs
++++ b/src/ipc/server.rs
+@@ -450,6 +450,15 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
+             let is_open = state.overview.is_open;
+             Response::OverviewState(Overview { is_open })
+         }
++        Request::Magnet(req) => {
++            crate::input::magnet::validate(&req)?;
++            let (tx, rx) = async_channel::bounded(1);
++            ctx.event_loop.insert_idle(move |state| {
++                let _ = tx.send_blocking(state.handle_magnet_request(req));
++            });
++            let result = rx.recv().await;
++            result.map_err(|_| String::from("error handling magnet request"))??
++        }
+         Request::Casts => {
+             let state = ctx.event_stream_state.borrow();
+             let casts = state.casts.casts.values().cloned().collect();
+@@ -932,6 +941,17 @@ impl State {
+         server.send_event(event);
+     }
+ 
++    pub fn ipc_magnet_targets_stale(&mut self, window_id: u64) {
++        let Some(server) = &self.niri.ipc_server else {
++            return;
++        };
++        let mut state = server.event_stream_state.borrow_mut();
++
++        let event = Event::MagnetTargetsStale { window_id };
++        state.apply(event.clone());
++        server.send_event(event);
++    }
++
+     pub fn ipc_screenshot_taken(&mut self, path: Option<String>) {
+         let Some(server) = &self.niri.ipc_server else {
+             return;
+diff --git a/src/niri.rs b/src/niri.rs
+index ec40e01..7d5a3d4 100644
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -368,6 +368,7 @@ pub struct Niri {
+     /// resolution mice.
+     pub notified_activity_this_iteration: bool,
+     pub pointer_inside_hot_corner: bool,
++    pub magnet: crate::input::magnet::Magnet,
+     pub tablet_cursor_location: Option<Point<f64, Logical>>,
+     pub gesture_swipe_3f_cumulative: Option<(f64, f64)>,
+     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
+@@ -2579,6 +2580,7 @@ impl Niri {
+             pointer_inactivity_timer_got_reset: false,
+             notified_activity_this_iteration: false,
+             pointer_inside_hot_corner: false,
++            magnet: Default::default(),
+             tablet_cursor_location: None,
+             gesture_swipe_3f_cumulative: None,
+             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
+@@ -3705,7 +3707,25 @@ impl Niri {
+ 
+         let output_scale = Scale::from(output.current_scale().fractional_scale());
+ 
++        // The magnet's effect draws the arrow or hand itself.
++        let replaced = self.magnet_hides_cursor(output)
++            && matches!(
++                render_cursor,
++                RenderCursor::Named {
++                    icon: CursorIcon::Default | CursorIcon::Pointer,
++                    ..
++                }
++            );
++
+         match render_cursor {
++            // Unless it's only its circle at rest, which goes on the cursor plane.
++            _ if replaced => {
++                let circle =
++                    self.magnet_pointer_circle(renderer, output, pointer_pos, output_scale);
++                if let Some(element) = circle {
++                    push(element.into());
++                }
++            }
+             RenderCursor::Hidden => (),
+             RenderCursor::Surface { surface, hotspot } => {
+                 let pointer_pos =
+@@ -4208,9 +4228,15 @@ impl Niri {
+             push
+         };
+ 
+-        // The pointer goes on the top.
++        // The pointer goes on the top, with the magnet's effect right under it.
+         if include_pointer && self.pointer_visibility.is_visible() {
+             self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
++            self.render_magnet_effect(output, &mut |elem| push(elem.into()));
++        }
++
++        // The magnet's debug view right under it, on screen only.
++        if ctx.target == RenderTarget::Output {
++            self.render_magnet_debug(output, &mut |elem| push(elem.into()));
+         }
+ 
+         // Next, the screen transition texture.
+@@ -4591,11 +4617,14 @@ impl Niri {
+         self.clock.set_unadjusted(target_presentation_time);
+ 
+         self.update_render_elements(Some(output));
++        self.update_magnet_effect(backend, output);
++        let magnet_animating = self.magnet_effect_animating(output);
+ 
+         let mut res = RenderResult::Skipped;
+         if self.monitors_active {
+             let state = self.output_state.get_mut(output).unwrap();
+             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
++            state.unfinished_animations_remain |= magnet_animating;
+             state.unfinished_animations_remain |=
+                 self.config_error_notification.are_animations_ongoing();
+             state.unfinished_animations_remain |= self.exit_confirm_dialog.are_animations_ongoing();
+@@ -6520,6 +6549,7 @@ niri_render_elements! {
+         Pointer = PointerRenderElements<R>,
+         Wayland = WaylandSurfaceRenderElement<R>,
+         SolidColor = SolidColorRenderElement,
++        MagnetEffect = crate::input::magnet::effect::MagnetEffectRenderElement,
+         ScreenshotUi = ScreenshotUiRenderElement,
+         WindowMruUi = WindowMruUiRenderElement<R>,
+         ExitConfirmDialog = ExitConfirmDialogRenderElement,
+diff --git a/src/render_helpers/shaders/mod.rs b/src/render_helpers/shaders/mod.rs
+index 7be9b15..919b197 100644
+--- a/src/render_helpers/shaders/mod.rs
++++ b/src/render_helpers/shaders/mod.rs
+@@ -21,6 +21,7 @@ pub struct Shaders {
+     pub custom_resize: RefCell<Option<ShaderProgram>>,
+     pub custom_close: RefCell<Option<ShaderProgram>>,
+     pub custom_open: RefCell<Option<ShaderProgram>>,
++    pub magnet_effect: RefCell<Option<ShaderProgram>>,
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+@@ -30,6 +31,7 @@ pub enum ProgramType {
+     Resize,
+     Close,
+     Open,
++    MagnetEffect,
+ }
+ 
+ impl Shaders {
+@@ -159,6 +161,7 @@ impl Shaders {
+             custom_resize: RefCell::new(None),
+             custom_close: RefCell::new(None),
+             custom_open: RefCell::new(None),
++            magnet_effect: RefCell::new(None),
+         }
+     }
+ 
+@@ -196,6 +199,13 @@ impl Shaders {
+         self.custom_open.replace(program)
+     }
+ 
++    pub fn replace_magnet_effect_program(
++        &self,
++        program: Option<ShaderProgram>,
++    ) -> Option<ShaderProgram> {
++        self.magnet_effect.replace(program)
++    }
++
+     pub fn program(&self, program: ProgramType) -> Option<ShaderProgram> {
+         match program {
+             ProgramType::Border => self.border.clone(),
+@@ -207,6 +217,7 @@ impl Shaders {
+                 .or_else(|| self.resize.clone()),
+             ProgramType::Close => self.custom_close.borrow().clone(),
+             ProgramType::Open => self.custom_open.borrow().clone(),
++            ProgramType::MagnetEffect => self.magnet_effect.borrow().clone(),
+         }
+     }
+ }

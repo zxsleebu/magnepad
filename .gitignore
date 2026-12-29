@@ -1,0 +1,15 @@
+.work/
+out/
+result*
+__pycache__/
+model/target/
+helper/target/
+.ruff_cache/
+.env
+.env.*
+!.env.example
+params.json
+*.bundle
+*.log
+*.raw.png
+/*.png

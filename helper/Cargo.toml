@@ -1,0 +1,12 @@
+[package]
+name = "magnepad"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Finds buttons, links and fields in the focused window through AT-SPI and sends them to the pointer magnet in the patched niri"
+
+[dependencies]
+async-io = "2"
+futures-lite = "2"
+serde_json = "1"
+zbus = "5"
