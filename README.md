@@ -17,10 +17,31 @@ session and an AT-SPI accessibility bus. The flake targets x86_64 Linux and
 pins niri 26.04. Target detection depends on what each application exposes
 through AT-SPI. Custom-drawn controls can be missing or misplaced.
 
+### Prebuilt packages
+
+Each [release](https://github.com/zxsleebu/magnepad/releases) includes the
+complete Nix runtime closure, including the patched compositor. To avoid
+compiling it locally, download the archive, `roots.txt` and `SHA256SUMS` from
+the same release into an empty directory. Only import a release you trust.
+The checksums detect download errors. Importing an unsigned closure requires
+a trusted Nix user and makes the paths available system-wide.
+
+```sh
+sha256sum --check SHA256SUMS &&
+  zstd -dc magnepad-x86_64-linux.nar.zst | sudo nix-store --import
+cat roots.txt
+```
+
+Importing the paths does not switch your current session. Use the matching
+tag and its pinned nixpkgs for the same store paths. A different nixpkgs
+revision can cause a rebuild.
+
+### NixOS and Home Manager
+
 1. Add the input to your flake.
 
    ```nix
-   inputs.magnepad.url = "github:zxsleebu/magnepad";
+   inputs.magnepad.url = "github:zxsleebu/magnepad/v0.1.0";
    ```
 
 2. Pass the input to your NixOS module and select the patched compositor.

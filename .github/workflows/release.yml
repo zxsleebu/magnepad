@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  build:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("helper/Cargo.toml","rb"))["package"]["version"])')
+          test "v$version" = "$GITHUB_REF_NAME"
+          python3 -m py_compile ./*.py tools/*.py
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: false
+      - name: Build and test the pinned packages
+        run: |
+          nix build --print-build-logs --no-link --no-update-lock-file --print-out-paths \
+            .#magnepad .#magnepad-model .#magnetctl .#magnepad-tune .#niri > roots.txt
+          test "$(wc -l < roots.txt)" -eq 5
+          while read -r path; do
+            if [[ -x "$path/bin/niri" ]]; then "$path/bin/niri" --version; fi
+            if [[ -x "$path/bin/magnepad" ]]; then "$path/bin/magnepad" --help; fi
+          done < roots.txt
+      - name: Export the complete Nix closure
+        shell: bash
+        run: |
+          mapfile -t roots < roots.txt
+          nix-store --query --requisites "${roots[@]}" > closure.txt
+          mapfile -t closure < closure.txt
+          nix-store --export "${closure[@]}" | zstd -T2 -6 -o magnepad-x86_64-linux.nar.zst
+          zstd --test magnepad-x86_64-linux.nar.zst
+          sha256sum magnepad-x86_64-linux.nar.zst roots.txt > SHA256SUMS
+      - name: Publish binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Magnepad $GITHUB_REF_NAME" \
+            --notes "Magnepad, its motion model, tuning window, magnetctl and patched niri for x86_64 Linux. See the README at this tag for Nix import instructions." \
+            magnepad-x86_64-linux.nar.zst roots.txt SHA256SUMS
