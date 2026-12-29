@@ -36,6 +36,11 @@ Importing the paths does not switch your current session. Use the matching
 tag and its pinned nixpkgs for the same store paths. A different nixpkgs
 revision can cause a rebuild.
 
+The smaller `magnepad-runtime-x86_64-linux.tar.zst` is for packagers. It
+contains the three native binaries and has its own `.sha256` file. Use the matching source tag for
+the shaders and Python tools. Rebind the ELF interpreter and library paths
+to your distribution before use.
+
 ### NixOS and Home Manager
 
 1. Add the input to your flake.

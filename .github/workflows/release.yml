@@ -46,11 +46,14 @@ jobs:
           mapfile -t closure < closure.txt
           nix-store --export "${closure[@]}" | zstd -T2 -6 -o magnepad-x86_64-linux.nar.zst
           zstd --test magnepad-x86_64-linux.nar.zst
+          bash tools/package-runtime.sh
           sha256sum magnepad-x86_64-linux.nar.zst roots.txt > SHA256SUMS
+          sha256sum magnepad-runtime-x86_64-linux.tar.zst > magnepad-runtime-x86_64-linux.tar.zst.sha256
       - name: Publish binaries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Magnepad $GITHUB_REF_NAME" \
             --notes "Magnepad, its motion model, tuning window, magnetctl and patched niri for x86_64 Linux. See the README at this tag for Nix import instructions." \
-            magnepad-x86_64-linux.nar.zst roots.txt SHA256SUMS
+            magnepad-x86_64-linux.nar.zst roots.txt SHA256SUMS \
+            magnepad-runtime-x86_64-linux.tar.zst magnepad-runtime-x86_64-linux.tar.zst.sha256
